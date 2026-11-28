@@ -705,7 +705,6 @@ export function DesktopControlCenter({
         policies: displayPolicies
       });
 
-      adminSessionRef.current?.invalidateTarget(nextSid);
       setLocalSelectedUserSid(nextSid);
       setPendingPolicies(transition.nextPendingPolicies);
       setDisplayPolicies(transition.invalidatedPolicies);

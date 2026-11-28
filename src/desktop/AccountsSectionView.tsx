@@ -46,7 +46,7 @@ export interface AccountsSectionViewProps {
   onCreateLegacyAccount: (event: React.FormEvent<HTMLFormElement>) => void | Promise<void>;
   onRefreshAccounts: () => void | Promise<void>;
   onCheckAccountsUnderUac: () => Promise<void>;
-  onNotify: (feedback: { tone: "success" | "error" | "warning"; message: string }) => void;
+  onNotify: (feedback: { tone: "success" | "error" | "warning"; message: string } | null) => void;
   sendIpc: <T>(action: string, payload?: unknown) => Promise<IpcResponse<T>>;
 }
 
@@ -110,6 +110,7 @@ export function AccountsSectionView({
   async function requestAccountPreview(plan: AdminAccountPlan, actionLabel: string) {
     if (effectiveBusy || !adminCanWrite || !canOperateAgent) return;
     dismissPreview();
+    onNotify(null);
     setLocalBusy(true);
     try {
       const previewRes = await sendIpc<AdminAccountPreviewDto>(
@@ -171,6 +172,7 @@ export function AccountsSectionView({
   async function handleConfirmAdminAccountPreview() {
     if (effectiveBusy || !canOperateAgent || !adminCanWrite || !adminPreview?.canApply || !pendingPlan ||
         (isCreatePreview && !canConfirmCreate) || (isRecoveryPreview && !isValidRecoveryCredential(recoveryPassword))) return;
+    onNotify(null);
     setLocalBusy(true);
     try {
       let payload: AdminAccountApplyPayload;
@@ -234,6 +236,7 @@ export function AccountsSectionView({
   async function verifyUnderUac() {
     dismissPreview();
     clearCredentials();
+    onNotify(null);
     setLocalBusy(true);
     try {
       await onCheckAccountsUnderUac();
