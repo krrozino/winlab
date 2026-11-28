@@ -41,10 +41,12 @@ public sealed class AdminAccountService(IAdminAccountStore store, Func<AdminMana
     {
         var inventory = store.Read();
         var environment = management();
+        var notes = AccountLimitations(inventory, environment, canWrite);
+        notes.Add(RecoveryProof);
         return new(inventory.Accounts, inventory.RecoverySid,
             !inventory.Complete ? "Inconclusive" : inventory.RecoverySid == null ? "NotDesignated" :
                 IsRecovery(Find(inventory, inventory.RecoverySid)) ? "Observed" : "Inconclusive",
-            canWrite && inventory.Complete && environment.Status == "NotDetected", [Protection, RecoveryProof]);
+            canWrite && inventory.Complete && environment.Status == "NotDetected", notes);
     }
 
     public AdminAccountPreviewDto Preview(AdminAccountPlan plan, bool canWrite) =>
@@ -53,11 +55,8 @@ public sealed class AdminAccountService(IAdminAccountStore store, Func<AdminMana
     private static AdminAccountPreviewDto Preview(AdminAccountPlan plan, AdminAccountInventory inventory,
         AdminManagementDto environment, bool canWrite)
     {
-        var notes = new List<string> { Protection };
+        var notes = AccountLimitations(inventory, environment, canWrite);
         var canApply = canWrite && inventory.Complete && environment.Status == "NotDetected";
-        if (!inventory.Complete) notes.Add("O Windows não confirmou o inventário local de contas.");
-        if (environment.Status != "NotDetected") notes.Add("Gerenciamento institucional detectado ou inconclusivo. Operações de conta suspensas.");
-        if (!canWrite) notes.Add("A operação exige uma instalação confiável e autorização administrativa do Windows.");
 
         AdminAccountDto? before;
         AdminAccountDto after;
@@ -105,6 +104,27 @@ public sealed class AdminAccountService(IAdminAccountStore store, Func<AdminMana
 
         string revision = Revision(new { plan, inventory, environment });
         return new(revision, "Machine", before, after, canApply, notes);
+    }
+
+    private static List<string> AccountLimitations(AdminAccountInventory inventory, AdminManagementDto environment, bool canWrite)
+    {
+        var notes = new List<string> { Protection };
+        if (!inventory.Complete)
+            notes.Add("O Windows não confirmou o inventário local de contas.");
+        if (environment.Status != "NotDetected")
+        {
+            notes.Add("Gerenciamento institucional detectado ou inconclusivo. Operações de conta suspensas.");
+            if (environment.Entra == "Inconclusive")
+            {
+                var reason = environment.EntraDiagnosticCode;
+                notes.Add(string.IsNullOrEmpty(reason)
+                    ? "O Windows não confirmou o estado do Microsoft Entra ID."
+                    : $"O Windows não confirmou o estado do Microsoft Entra ID ({reason}).");
+            }
+        }
+        if (!canWrite)
+            notes.Add("A operação exige uma instalação confiável e autorização administrativa do Windows.");
+        return notes;
     }
 
     public AdminAccountResultDto Apply(AdminAccountPlan plan, string revision, string? password)

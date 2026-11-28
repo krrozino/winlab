@@ -102,6 +102,41 @@ public class AdminAccountsTests
         Assert.Throws<InvalidOperationException>(() => service.Apply(plan, "", Credential));
     }
 
+    [Theory]
+    [InlineData("Student", "HRESULT 0x80070005")]
+    [InlineData("Superadmin", "API_ENTRY_UNAVAILABLE")]
+    [InlineData("Student", "JOIN_TYPE_UNKNOWN")]
+    public void InconclusiveEntraExplainsTheBlockWithoutAllowingWrites(string role, string diagnosticCode)
+    {
+        var store = new AccountStore { RecoverySid = RecoverySid };
+        var service = new AdminAccountService(store, () => Standalone with
+        {
+            Status = "Inconclusive", Entra = "Inconclusive", EntraDiagnosticCode = diagnosticCode
+        });
+        var plan = new AdminAccountPlan("Create", "nova-conta", role);
+        var query = service.Query(true);
+        var preview = service.Preview(plan, true);
+
+        Assert.False(query.CanWrite);
+        Assert.False(preview.CanApply);
+        Assert.Contains(query.Limitations, note => note.Contains($"Entra ID ({diagnosticCode})", StringComparison.Ordinal));
+        Assert.Contains(preview.Limitations, note => note.Contains($"Entra ID ({diagnosticCode})", StringComparison.Ordinal));
+        Assert.Throws<InvalidOperationException>(() => service.Apply(plan, preview.Revision, Credential));
+        Assert.Single(store.Accounts);
+    }
+
+    [Fact]
+    public void AccountQueryDistinguishesAnAuthorizationBlockFromAnEntraBlock()
+    {
+        var service = Service(new AccountStore());
+        var query = service.Query(false);
+
+        Assert.False(query.CanWrite);
+        Assert.Contains(query.Limitations, note => note.Contains("autorização administrativa", StringComparison.Ordinal));
+        Assert.DoesNotContain(query.Limitations, note => note.Contains("Entra ID", StringComparison.Ordinal));
+        Assert.True(service.Query(true).CanWrite);
+    }
+
     [Fact]
     public void StudentCannotBeDisabledWhenRecoveryIsUnavailable()
     {

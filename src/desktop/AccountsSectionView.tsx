@@ -2,6 +2,7 @@
 
 import { useState } from "react";
 import type { IpcResponse, LocalUserDto } from "./contracts";
+import { hasMatchingAccountCreateCredential } from "./account-create-credential";
 import {
   ADMIN_IPC_ACTIONS,
   buildUnifiedAccountRows,
@@ -74,6 +75,7 @@ export function AccountsSectionView({
     (row) => row.role === "Superadmin" || row.privilegeClassification === "Administrator"
   ).length;
   const studentCount = unifiedRows.filter((row) => row.role === "Student").length;
+  const canConfirmCreate = hasMatchingAccountCreateCredential(accountPassword, repeatPassword);
 
   async function requestAccountPreview(plan: AdminAccountPlan, actionLabel: string) {
     setLocalBusy(true);
@@ -113,7 +115,7 @@ export function AccountsSectionView({
       });
       return;
     }
-    if (!accountPassword || accountPassword !== repeatPassword || accountPassword.length < 8) {
+    if (!canConfirmCreate) {
       onNotify({
         tone: "error",
         message: "Informe uma senha com mínimo de 8 caracteres e confirme corretamente."
@@ -129,7 +131,7 @@ export function AccountsSectionView({
   }
 
   async function handleConfirmAdminAccountPreview() {
-    if (!adminPreview || !pendingPlan) return;
+    if (!adminPreview || !pendingPlan || (pendingPlan.operation === "Create" && !canConfirmCreate)) return;
     setLocalBusy(true);
     try {
       let payload: AdminAccountApplyPayload;
@@ -469,6 +471,13 @@ export function AccountsSectionView({
                 Conecte ao Windows real ou ative o Modo Demonstração para criar contas.
               </small>
             )}
+            {canOperateAgent && !adminCanWrite && (
+              <small className="wl-muted" role="status">
+                {adminAccountsData
+                  ? "Criação indisponível. Consulte as condições administrativas acima."
+                  : "O WinLab ainda não confirmou a autorização para criar contas."}
+              </small>
+            )}
           </div>
         </form>
 
@@ -531,11 +540,17 @@ export function AccountsSectionView({
                   effectiveBusy ||
                   !adminPreview.canApply ||
                   !adminCanWrite ||
-                  (isRecoveryPreview && recoveryPassword.length < 1)
+                  (isRecoveryPreview && recoveryPassword.length < 1) ||
+                  (pendingPlan.operation === "Create" && !canConfirmCreate)
                 }
               >
                 Confirmar alteração
               </button>
+              {pendingPlan.operation === "Create" && !canConfirmCreate && (
+                <small className="wl-muted" role="status">
+                  Para confirmar, informe novamente a senha inicial de no mínimo 8 caracteres e repita-a.
+                </small>
+              )}
             </div>
           </div>
         )}

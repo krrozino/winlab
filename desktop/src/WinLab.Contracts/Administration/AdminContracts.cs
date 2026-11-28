@@ -29,7 +29,12 @@ public sealed record AdminAccountPreviewDto(string Revision, string Scope, Admin
 
 public sealed record AdminAccountResultDto(AdminAccountDto Account, string Message);
 
-public sealed record AdminManagementDto(string Status, string Domain, string Entra, string Mdm, string? EntraScope = null);
+public sealed record AdminManagementDto(string Status, string Domain, string Entra, string Mdm, string? EntraScope = null)
+{
+    // Only a fixed label or numeric system status. Never tenant or user information.
+    [System.Text.Json.Serialization.JsonIgnore]
+    public string? EntraDiagnosticCode { get; init; }
+}
 
 public sealed record AdminDiagnosticSignalDto(string Id, string Name, string Scope, string ObservedState,
     string Origin, string EffectiveState, string Detail);
