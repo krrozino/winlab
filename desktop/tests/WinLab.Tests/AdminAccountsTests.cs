@@ -102,6 +102,41 @@ public class AdminAccountsTests
         Assert.Throws<InvalidOperationException>(() => service.Apply(plan, "", Credential));
     }
 
+    [Theory]
+    [InlineData("Student", "HRESULT 0x80070005")]
+    [InlineData("Superadmin", "API_ENTRY_UNAVAILABLE")]
+    [InlineData("Student", "JOIN_TYPE_UNKNOWN")]
+    public void InconclusiveEntraExplainsTheBlockWithoutAllowingWrites(string role, string diagnosticCode)
+    {
+        var store = new AccountStore { RecoverySid = RecoverySid };
+        var service = new AdminAccountService(store, () => Standalone with
+        {
+            Status = "Inconclusive", Entra = "Inconclusive", EntraDiagnosticCode = diagnosticCode
+        });
+        var plan = new AdminAccountPlan("Create", "nova-conta", role);
+        var query = service.Query(true);
+        var preview = service.Preview(plan, true);
+
+        Assert.False(query.CanWrite);
+        Assert.False(preview.CanApply);
+        Assert.Contains(query.Limitations, note => note.Contains($"Entra ID ({diagnosticCode})", StringComparison.Ordinal));
+        Assert.Contains(preview.Limitations, note => note.Contains($"Entra ID ({diagnosticCode})", StringComparison.Ordinal));
+        Assert.Throws<InvalidOperationException>(() => service.Apply(plan, preview.Revision, Credential));
+        Assert.Single(store.Accounts);
+    }
+
+    [Fact]
+    public void AccountQueryDistinguishesAnAuthorizationBlockFromAnEntraBlock()
+    {
+        var service = Service(new AccountStore());
+        var query = service.Query(false);
+
+        Assert.False(query.CanWrite);
+        Assert.Contains(query.Limitations, note => note.Contains("autorização administrativa", StringComparison.Ordinal));
+        Assert.DoesNotContain(query.Limitations, note => note.Contains("Entra ID", StringComparison.Ordinal));
+        Assert.True(service.Query(true).CanWrite);
+    }
+
     [Fact]
     public void StudentCannotBeDisabledWhenRecoveryIsUnavailable()
     {
@@ -114,6 +149,88 @@ public class AdminAccountsTests
         Assert.True(store.Accounts[1].Enabled);
     }
 
+    [Theory]
+    [InlineData(4, "Student")]
+    [InlineData(5, "Student")]
+    [InlineData(6, "Superadmin")]
+    [InlineData(127, "Superadmin")]
+    public void CreationPassesAValidCredentialVerbatimToTheWindowsWriter(int length, string role)
+    {
+        var store = new AccountStore { RecoverySid = RecoverySid };
+        var service = Service(store);
+        var plan = new AdminAccountPlan("Create", "conta-nova", role);
+        string password = " ç? " + new string('x', length - 4);
+
+        var result = service.Apply(plan, service.Preview(plan, true).Revision, password);
+
+        Assert.True(result.Account.Enabled);
+        Assert.Equal(role, result.Account.Role);
+        Assert.Equal(password, store.LastCredential);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    [InlineData(128)]
+    public void CreationRejectsInvalidLengthBeforeCallingTheWindowsWriter(int length)
+    {
+        var store = new AccountStore();
+        var service = Service(store);
+        var plan = new AdminAccountPlan("Create", "aluno", "Student");
+
+        Assert.Throws<ArgumentException>(() => service.Apply(plan, service.Preview(plan, true).Revision, new string('x', length)));
+        Assert.Null(store.LastCredential);
+    }
+
+    [Fact]
+    public void CreationRejectsNullCharactersAndRecoveryUsesItsOwnMinimum()
+    {
+        var store = new AccountStore();
+        var service = Service(store);
+        var create = new AdminAccountPlan("Create", "aluno", "Student");
+        Assert.Throws<ArgumentException>(() => service.Apply(create, service.Preview(create, true).Revision, "abc\0"));
+
+        var recovery = new AdminAccountPlan("ProtectRecovery", Sid: RecoverySid);
+        var result = service.Apply(recovery, service.Preview(recovery, true).Revision, "a1");
+
+        Assert.Equal("Recovery", result.Account.Role);
+        Assert.Equal("a1", store.LastCredential);
+    }
+
+    [Fact]
+    public void IncompleteInventoryCanBeCheckedUnderUacButCannotAuthorizeChanges()
+    {
+        var store = new AccountStore { InventoryComplete = false };
+        var service = Service(store);
+
+        var query = service.Query(true);
+        Assert.True(query.CanCheckUnderUac);
+        Assert.False(query.CanWrite);
+        Assert.False(service.Query(false).CanCheckUnderUac);
+
+        var institutional = new AdminAccountService(store, () => Standalone with { Status = "Detected", Domain = "Detected" });
+        Assert.False(institutional.Query(true).CanCheckUnderUac);
+        var workplace = new AdminAccountService(store, () => Standalone with { Status = "Inconclusive", Entra = "Detected", EntraScope = "User" });
+        Assert.False(workplace.Query(true).CanCheckUnderUac);
+    }
+
+    [Fact]
+    public void PasswordPolicyFailureReturnsTheNativeCodeWithoutRecordingAnAccount()
+    {
+        var store = new AccountStore { CreateErrorCode = 2245 };
+        var service = Service(store);
+        var plan = new AdminAccountPlan("Create", "aluno", "Student");
+
+        var error = Assert.Throws<AccountNativeException>(() => service.Apply(plan, service.Preview(plan, true).Revision, "abc1"));
+
+        Assert.Equal("WINDOWS_PASSWORD_POLICY", error.ErrorCode);
+        Assert.Contains("2245", error.Message);
+        Assert.DoesNotContain("abc1", error.Message);
+        Assert.Single(store.Accounts);
+    }
+
     private static AdminAccountService Service(AccountStore store) => new(store, () => Standalone);
 
     private sealed class AccountStore : IAdminAccountStore, IAdminAccountWriter
@@ -124,11 +241,16 @@ public class AdminAccountsTests
         public bool ConfirmGroups { get; init; } = true;
         public bool CanLogOn { get; init; } = true;
         public bool EnabledNewAccount { get; private set; }
+        public bool InventoryComplete { get; init; } = true;
+        public int? CreateErrorCode { get; init; }
+        public string? LastCredential { get; private set; }
 
-        public AdminAccountInventory Read() => new(Accounts.ToArray(), RecoverySid, true);
+        public AdminAccountInventory Read() => new(Accounts.ToArray(), RecoverySid, InventoryComplete);
 
         public AdminAccountDto CreateDisabled(string name, string password)
         {
+            if (CreateErrorCode is int code) throw new AccountNativeException("criar a conta desabilitada", code);
+            LastCredential = password;
             var account = new AdminAccountDto(name, StudentSid, false, "Unmanaged", "StandardUser", true, []);
             Accounts.Add(account);
             return account;
@@ -151,7 +273,11 @@ public class AdminAccountsTests
 
         public void QuarantineCreatedAccount(AdminAccountDto account) =>
             Update(account, old => old with { Enabled = false, Role = "Unmanaged", Protected = true });
-        public bool VerifyLocalLogon(AdminAccountDto account, string password) => CanLogOn;
+        public bool VerifyLocalLogon(AdminAccountDto account, string password)
+        {
+            LastCredential = password;
+            return CanLogOn;
+        }
         public void RecordRecovery(string sid)
         {
             RecoverySid = sid;

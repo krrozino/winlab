@@ -93,7 +93,7 @@ test("the installer must package the directory where the helper is published", (
 });
 
 test("the per-machine installer registers the digest consumed by trusted elevation", () => {
-  assert.match(executorClient, /ExecutorInstallTrust\.FindInstalledExecutor\(\)/);
+  assert.match(executorClient, /ExecutorInstallTrust\.CheckInstalledExecutor\(\)/);
   assert.match(installerScript, /DefaultDirName=\{autopf\}\\WinLab/);
   assert.match(installerScript, /GetSHA256OfFile\(ExpandConstant\('\{app\}\\WinLab\.Executor\.exe'\)\)/);
   assert.match(installerScript, /RegWriteStringValue\(HKLM64, 'SOFTWARE\\WinLab\\DesktopInstallation', 'ExecutorSha256'/);

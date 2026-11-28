@@ -19,13 +19,18 @@ public sealed class WindowsAdminDiagnostics(IRegistryService registry)
         if (!OperatingSystem.IsWindows())
             return new("Inconclusive", "Inconclusive", "Inconclusive", "Inconclusive");
 
-        string domain = GetDomainEvidence();
-        var (entra, entraScope) = GetEntraEvidence();
-        string mdm = GetMdmEvidence();
+        var (domain, domainCode) = GetDomainEvidence();
+        var (entra, entraScope, entraDiagnosticCode) = GetEntraEvidence();
+        var (mdm, mdmCode) = GetMdmEvidence();
         string status = domain == "Detected" || entraScope == "Machine" || mdm == "Detected" ? "Detected"
             : domain == "NotDetected" && entra == "NotDetected" && mdm == "NotDetected" ? "NotDetected"
             : "Inconclusive";
-        return new(status, domain, entra, mdm, entraScope);
+        return new(status, domain, entra, mdm, entraScope)
+        {
+            EntraDiagnosticCode = entraDiagnosticCode,
+            DomainDiagnosticCode = domainCode,
+            MdmDiagnosticCode = mdmCode
+        };
     }
 
     public IReadOnlyList<AdminDiagnosticSignalDto> QuerySignals(AdminManagementDto management)
@@ -75,51 +80,55 @@ public sealed class WindowsAdminDiagnostics(IRegistryService registry)
             "Confiança Authenticode local para o executável observado. A verificação usa informações locais e não prova reputação SmartScreen ou autorização de execução.");
     }
 
-    private static string GetDomainEvidence()
+    private static (string State, string? Code) GetDomainEvidence()
     {
         try
         {
             int result = NetGetJoinInformation(null, out var name, out var joinStatus);
             if (name != IntPtr.Zero) NetApiBufferFree(name);
-            return result != 0 ? "Inconclusive" : joinStatus switch
+            return result != 0 ? ("Inconclusive", $"Win32 {result}") : joinStatus switch
             {
-                3 => "Detected",
-                1 or 2 => "NotDetected",
-                _ => "Inconclusive"
+                3 => ("Detected", null),
+                1 or 2 => ("NotDetected", null),
+                _ => ("Inconclusive", "JOIN_TYPE_UNKNOWN")
             };
         }
-        catch (Exception ex) when (MissingApi(ex)) { return "Inconclusive"; }
+        catch (Exception ex) when (MissingApi(ex)) { return ("Inconclusive", "API_UNAVAILABLE"); }
     }
 
-    private static (string State, string? Scope) GetEntraEvidence()
+    private static (string State, string? Scope, string? DiagnosticCode) GetEntraEvidence()
     {
         try
         {
             int result = NetGetAadJoinInformation(null, out var info);
             try
             {
-                if (result != 0) return ("Inconclusive", null);
-                if (info == IntPtr.Zero) return ("NotDetected", null);
+                // The documented absence of an Entra device or work account is S_OK with a null result.
+                if (result != 0) return ("Inconclusive", null, $"HRESULT 0x{unchecked((uint)result):X8}");
+                if (info == IntPtr.Zero) return ("NotDetected", null, null);
                 return Marshal.ReadInt32(info) switch
                 {
-                    1 => ("Detected", "Machine"),
-                    2 => ("Detected", "User"),
-                    _ => ("Inconclusive", null)
+                    1 => ("Detected", "Machine", null),
+                    2 => ("Detected", "User", null),
+                    _ => ("Inconclusive", null, "JOIN_TYPE_UNKNOWN")
                 };
             }
             finally { if (info != IntPtr.Zero) NetFreeAadJoinInformation(info); }
         }
-        catch (Exception ex) when (MissingApi(ex)) { return ("Inconclusive", null); }
+        catch (EntryPointNotFoundException) { return ("Inconclusive", null, "API_ENTRY_UNAVAILABLE"); }
+        catch (DllNotFoundException) { return ("Inconclusive", null, "API_LIBRARY_UNAVAILABLE"); }
     }
 
-    private static string GetMdmEvidence()
+    private static (string State, string? Code) GetMdmEvidence()
     {
         try
         {
+            // A null output buffer requests only enrollment status, without reading a UPN.
             int result = IsDeviceRegisteredWithManagement(out bool registered, 0, IntPtr.Zero);
-            return result == 0 ? registered ? "Detected" : "NotDetected" : "Inconclusive";
+            return result == 0 ? (registered ? "Detected" : "NotDetected", null)
+                : ("Inconclusive", $"HRESULT 0x{unchecked((uint)result):X8}");
         }
-        catch (Exception ex) when (MissingApi(ex)) { return "Inconclusive"; }
+        catch (Exception ex) when (MissingApi(ex)) { return ("Inconclusive", "API_UNAVAILABLE"); }
     }
 
     private static bool MissingApi(Exception ex) => ex is DllNotFoundException or EntryPointNotFoundException;
@@ -191,10 +200,10 @@ public sealed class WindowsAdminDiagnostics(IRegistryService registry)
         public IntPtr SignatureSettings;
     }
 
-    [DllImport("netapi32.dll", CharSet = CharSet.Unicode)]
+    [DllImport("netapi32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
     private static extern int NetGetJoinInformation(string? server, out IntPtr name, out int status);
 
-    [DllImport("netapi32.dll", CharSet = CharSet.Unicode)]
+    [DllImport("netapi32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
     private static extern int NetGetAadJoinInformation(string? tenantId, out IntPtr info);
 
     [DllImport("netapi32.dll")]

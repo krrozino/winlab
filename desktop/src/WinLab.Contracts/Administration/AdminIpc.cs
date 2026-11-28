@@ -39,20 +39,37 @@ public sealed class AdminIpc(AdminAccountService accounts, WindowsAdminDiagnosti
     }
 
     public async Task<IpcResponse<object>> HandleAsync(string id, string action, JsonElement root, bool authorized,
-        Func<Task<IpcResponse<object>>>? callExecutor = null, CancellationToken ct = default)
+        Func<Task<IpcResponse<object>>>? callExecutor = null, CancellationToken ct = default,
+        string? authorizationBlock = null, string? authorizationCode = null)
     {
         try
         {
             bool legacy = action == IpcConstants.ActionCreateLocalAccount;
             var request = legacy ? AdminRequest.ParseLegacyAccount(root) : AdminRequest.Parse(action, root);
-            if (request.ElevatedRead && callExecutor != null)
-                return authorized ? await callExecutor()
-                    : IpcResponse<object>.Fail(id, ExecutorInstallTrust.ReadOnlyMessage, "TRUSTED_EXECUTOR_REQUIRED");
+            bool accountAction = legacy || action is AdminActions.AccountsQuery or AdminActions.AccountsPreview or AdminActions.AccountsApply;
+            if (authorized && callExecutor != null && accountAction && (request.ElevatedRead || legacy || AdminActions.IsMutation(action)))
+            {
+                // An elevated token cannot supersede evidence of institutional management in the desktop session.
+                var management = WindowsAdminDiagnostics.QueryManagement();
+                if (management.Status == "Detected" || management.EntraScope == "User")
+                    return IpcResponse<object>.Fail(id,
+                        "O Windows detectou gerenciamento institucional ou uma conta corporativa ou de estudante conectada. Atualize o diagnóstico e consulte o administrador.",
+                        "INSTITUTIONAL_ACCOUNT_MANAGEMENT");
+            }
+
+            if (request.ElevatedRead)
+            {
+                if (!authorized)
+                    return IpcResponse<object>.Fail(id, authorizationBlock ?? ExecutorInstallTrust.ReadOnlyMessage,
+                        authorizationCode ?? "TRUSTED_EXECUTOR_REQUIRED");
+                if (callExecutor != null) return await callExecutor();
+            }
 
             if (legacy || AdminActions.IsMutation(action))
             {
                 if (!authorized)
-                    return IpcResponse<object>.Fail(id, ExecutorInstallTrust.ReadOnlyMessage, "TRUSTED_EXECUTOR_REQUIRED");
+                    return IpcResponse<object>.Fail(id, authorizationBlock ?? ExecutorInstallTrust.ReadOnlyMessage,
+                        authorizationCode ?? "TRUSTED_EXECUTOR_REQUIRED");
                 if (callExecutor != null) return await callExecutor();
 
                 ct.ThrowIfCancellationRequested();
@@ -76,8 +93,8 @@ public sealed class AdminIpc(AdminAccountService accounts, WindowsAdminDiagnosti
 
             return action switch
             {
-                AdminActions.AccountsQuery => Success(id, accounts.Query(authorized)),
-                AdminActions.AccountsPreview => Success(id, accounts.Preview(request.AccountPlan!, authorized)),
+                AdminActions.AccountsQuery => Success(id, accounts.Query(authorized, authorizationBlock, request.ElevatedRead)),
+                AdminActions.AccountsPreview => Success(id, accounts.Preview(request.AccountPlan!, authorized, authorizationBlock)),
                 AdminActions.DiagnosticsQuery => Success(id, await QueryDiagnosticsAsync(request.TargetUserSid, authorized, ct)),
                 AdminActions.PermissionsQuery => Success(id, await permissions.QueryAsync(request.TargetUserSid, authorized, ct)),
                 AdminActions.PermissionsPreview => Success(id, await permissions.PreviewAsync(request.PermissionPlan!, authorized, ct)),
@@ -87,6 +104,10 @@ public sealed class AdminIpc(AdminAccountService accounts, WindowsAdminDiagnosti
         catch (ArgumentException ex)
         {
             return IpcResponse<object>.Fail(id, ex.Message, "INVALID_ADMIN_PAYLOAD");
+        }
+        catch (AccountNativeException ex)
+        {
+            return IpcResponse<object>.Fail(id, ex.Message, ex.ErrorCode);
         }
         catch (InvalidOperationException ex)
         {

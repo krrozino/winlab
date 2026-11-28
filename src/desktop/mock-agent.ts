@@ -1,3 +1,4 @@
+import { ACCOUNT_PASSWORD_ERROR, isValidAccountCreateCredential } from "./account-create-credential";
 import {
   ALLOWED_IPC_ACTIONS,
   DesktopIpcTransport,
@@ -164,8 +165,14 @@ export class MockDesktopAgent implements DesktopIpcTransport {
       };
     }
 
-    const rawString = JSON.stringify(envelope);
-    const shellCheck = validateNoArbitraryShell(rawString);
+    const payload = envelope.payload as Record<string, unknown> | undefined;
+    const typedAccountCreate = envelope.action === IPC_CONSTANTS.ACTION_CREATE_LOCAL_ACCOUNT &&
+      payload && typeof payload.name === "string" && typeof payload.password === "string" &&
+      typeof payload.isAdmin === "boolean" && Object.keys(payload).length === 3;
+    // The typed account handler treats the password as data and does not send it to a shell.
+    const shellCheck = validateNoArbitraryShell(JSON.stringify(typedAccountCreate
+      ? { ...envelope, payload: { name: payload.name, isAdmin: payload.isAdmin } }
+      : envelope));
     if (!shellCheck.isSafe) {
       return {
         id: crypto.randomUUID(),
@@ -299,7 +306,7 @@ export class MockDesktopAgent implements DesktopIpcTransport {
           replyToId: envelope.id,
           success: true,
           data: {
-            currentVersion: "0.9.2",
+            currentVersion: "0.9.3",
             installChannel: "Velopack",
             autoUpdateSupported: true,
             feedUrl: "https://github.com/krrozino/winlab",
@@ -421,12 +428,12 @@ export class MockDesktopAgent implements DesktopIpcTransport {
             errorCode: "INVALID_ACCOUNT_REQUEST"
           };
         }
-        if (password.length < 8) {
+        if (!isValidAccountCreateCredential(password)) {
           return {
             id: crypto.randomUUID(),
             replyToId: envelope.id,
             success: false,
-            error: "Use uma senha com pelo menos 8 caracteres.",
+            error: ACCOUNT_PASSWORD_ERROR,
             errorCode: "ACCOUNT_CREATE_FAILED"
           };
         }

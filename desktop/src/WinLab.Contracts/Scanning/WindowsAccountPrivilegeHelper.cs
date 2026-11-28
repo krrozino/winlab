@@ -43,7 +43,7 @@ namespace WinLab.Contracts.Scanning
             }
             catch (Exception ex)
             {
-                error = $"Falha ao resolver nome de grupo interno do Windows: {ex.Message}";
+                error = $"Falha ao resolver nome de grupo interno do Windows (0x{unchecked((uint)ex.HResult):X8}).";
                 return false;
             }
         }
@@ -65,71 +65,48 @@ namespace WinLab.Contracts.Scanning
 
             var adminSids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             bool hasNestedGroups = false;
-            IntPtr bufPtr = IntPtr.Zero;
-
             try
             {
-                uint entriesRead = 0;
-                uint totalEntries = 0;
+                uint status;
                 IntPtr resumeHandle = IntPtr.Zero;
-
-                uint status = NativeNetApi.NetLocalGroupGetMembers(
-                    null,
-                    groupName,
-                    2,
-                    out bufPtr,
-                    NativeNetApi.MAX_PREFERRED_LENGTH,
-                    out entriesRead,
-                    out totalEntries,
-                    ref resumeHandle
-                );
-
-                if (status != 0)
+                do
                 {
-                    return new AdminGroupMembersSnapshot(false, Array.Empty<string>(), false, $"NetLocalGroupGetMembers falhou com código Win32 {status}.");
-                }
-
-                if (entriesRead > 0 && bufPtr == IntPtr.Zero)
-                {
-                    return new AdminGroupMembersSnapshot(false, Array.Empty<string>(), false, "NetLocalGroupGetMembers retornou buffer nulo.");
-                }
-
-                if (bufPtr != IntPtr.Zero)
-                {
-                    int structSize = Marshal.SizeOf<NativeNetApi.LOCALGROUP_MEMBERS_INFO_2>();
-                    for (int i = 0; i < entriesRead; i++)
+                    IntPtr previousHandle = resumeHandle;
+                    status = NativeNetApi.NetLocalGroupGetMembers(null, groupName, 2, out var buffer,
+                        NativeNetApi.MAX_PREFERRED_LENGTH, out uint entriesRead, out _, ref resumeHandle);
+                    try
                     {
-                        IntPtr currentPtr = IntPtr.Add(bufPtr, i * structSize);
-                        var member = Marshal.PtrToStructure<NativeNetApi.LOCALGROUP_MEMBERS_INFO_2>(currentPtr);
+                        if (status is not (0 or NativeNetApi.ErrorMoreData))
+                            return new(false, Array.Empty<string>(), false, $"NetLocalGroupGetMembers falhou com código Win32 {status}.");
+                        if ((entriesRead > 0 && buffer == IntPtr.Zero) ||
+                            (status != 0 && (entriesRead == 0 || resumeHandle == previousHandle)))
+                            return new(false, Array.Empty<string>(), false, "NetLocalGroupGetMembers retornou uma página incompleta.");
 
-                        // SidTypeUser = 1; any other non-user SID (Group, Alias, WellKnownGroup) represents nested/indirect membership
-                        if (member.lgrmi2_sidusage != 1)
+                        int structSize = Marshal.SizeOf<NativeNetApi.LOCALGROUP_MEMBERS_INFO_2>();
+                        for (int i = 0; i < entriesRead; i++)
                         {
-                            hasNestedGroups = true;
-                        }
+                            var member = Marshal.PtrToStructure<NativeNetApi.LOCALGROUP_MEMBERS_INFO_2>(
+                                IntPtr.Add(buffer, i * structSize));
+                            if (member.lgrmi2_sid == IntPtr.Zero)
+                                return new(false, Array.Empty<string>(), hasNestedGroups, "NetLocalGroupGetMembers retornou um SID nulo.");
 
-                        if (member.lgrmi2_sid == IntPtr.Zero)
-                        {
-                            return new AdminGroupMembersSnapshot(false, Array.Empty<string>(), hasNestedGroups, "Membro do grupo Administradores possui ponteiro SID nulo.");
+                            // Any SID type other than SidTypeUser can represent indirect membership.
+                            hasNestedGroups |= member.lgrmi2_sidusage != 1;
+                            adminSids.Add(new SecurityIdentifier(member.lgrmi2_sid).Value);
                         }
-
-                        var sid = new SecurityIdentifier(member.lgrmi2_sid);
-                        adminSids.Add(sid.Value);
                     }
-                }
+                    finally
+                    {
+                        if (buffer != IntPtr.Zero) NativeNetApi.NetApiBufferFree(buffer);
+                    }
+                } while (status == NativeNetApi.ErrorMoreData);
 
-                return new AdminGroupMembersSnapshot(true, adminSids, hasNestedGroups);
+                return new(true, adminSids, hasNestedGroups);
             }
             catch (Exception ex)
             {
-                return new AdminGroupMembersSnapshot(false, Array.Empty<string>(), hasNestedGroups, $"Exceção ao consultar membros do grupo Administradores: {ex.Message}");
-            }
-            finally
-            {
-                if (bufPtr != IntPtr.Zero)
-                {
-                    NativeNetApi.NetApiBufferFree(bufPtr);
-                }
+                return new(false, Array.Empty<string>(), hasNestedGroups,
+                    $"Exceção ao consultar membros do grupo local (0x{unchecked((uint)ex.HResult):X8}).");
             }
         }
 
@@ -169,6 +146,9 @@ namespace WinLab.Contracts.Scanning
                     return new UserLocalGroupsSnapshot(false, Array.Empty<string>(), $"NetUserGetLocalGroups falhou com código Win32 {status}.");
                 }
 
+                if (entriesRead > 0 && bufPtr == IntPtr.Zero)
+                    return new(false, Array.Empty<string>(), "NetUserGetLocalGroups retornou um buffer nulo.");
+
                 if (bufPtr != IntPtr.Zero)
                 {
                     int structSize = Marshal.SizeOf<NativeNetApi.LOCALGROUP_USERS_INFO_0>();
@@ -176,10 +156,9 @@ namespace WinLab.Contracts.Scanning
                     {
                         IntPtr currentPtr = IntPtr.Add(bufPtr, i * structSize);
                         var info = Marshal.PtrToStructure<NativeNetApi.LOCALGROUP_USERS_INFO_0>(currentPtr);
-                        if (!string.IsNullOrWhiteSpace(info.lgrui0_name))
-                        {
-                            groups.Add(info.lgrui0_name);
-                        }
+                        if (string.IsNullOrWhiteSpace(info.lgrui0_name))
+                            return new(false, Array.Empty<string>(), "NetUserGetLocalGroups retornou um grupo sem nome.");
+                        groups.Add(info.lgrui0_name);
                     }
                 }
 
@@ -187,7 +166,7 @@ namespace WinLab.Contracts.Scanning
             }
             catch (Exception ex)
             {
-                return new UserLocalGroupsSnapshot(false, Array.Empty<string>(), $"Exceção ao consultar grupos locais do usuário: {ex.Message}");
+                return new UserLocalGroupsSnapshot(false, Array.Empty<string>(), $"Exceção ao consultar grupos locais do usuário (0x{unchecked((uint)ex.HResult):X8}).");
             }
             finally
             {
@@ -334,6 +313,7 @@ namespace WinLab.Contracts.Scanning
 
         internal static class NativeNetApi
         {
+            public const uint ErrorMoreData = 234;
             public const uint FILTER_NORMAL_ACCOUNT = 0x0002;
             public const uint MAX_PREFERRED_LENGTH = 0xFFFFFFFF;
             public const uint UF_ACCOUNTDISABLE = 0x0002;

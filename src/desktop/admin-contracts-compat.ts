@@ -81,9 +81,7 @@ const MUTATION_IPC_ACTIONS: ReadonlySet<string> = new Set([
 
 const ADMIN_FALLBACK_ERROR_CODES: ReadonlySet<string> = new Set([
   "UNHANDLED_ACTION",
-  "UNAUTHORIZED_ACTION",
-  "PLATFORM_NOT_SUPPORTED",
-  "ADMIN_UNAVAILABLE"
+  "UNAUTHORIZED_ACTION"
 ]);
 
 const LOCAL_WINDOWS_SID_REGEX = /^S-1-5-21-(\d+)-(\d+)-(\d+)-(\d+)$/;
@@ -236,6 +234,9 @@ export type AdminProbeLoadResult =
       stale: false;
       capabilities: AdminBackendCapabilities;
       accounts: AdminAccountsDto | null;
+      accountsError?: string;
+      legacyAccounts: boolean;
+      targetStale?: boolean;
       permissions: AdminPermissionsDto | null;
       diagnostics: AdminDiagnosticsDto | null;
     };
@@ -264,6 +265,7 @@ export type AdminPermissionPreviewResult =
 export class AdminCenterSession {
   private generation = 0;
   private previewGeneration = 0;
+  private accountsGeneration = 0;
   private currentTargetSid: string | null = null;
 
   public getTargetSid(): string | null {
@@ -273,7 +275,12 @@ export class AdminCenterSession {
   /**
    * Invalida imediatamente quaisquer consultas e previas em andamento ao trocar conta ou modo.
    */
-  public invalidate(nextTargetSid?: string | null): number {
+  public invalidate(nextTargetSid?: string | null): void {
+    this.accountsGeneration += 1;
+    this.invalidateTarget(nextTargetSid);
+  }
+
+  public invalidateTarget(nextTargetSid?: string | null): number {
     this.generation += 1;
     this.previewGeneration += 1;
     this.currentTargetSid = nextTargetSid?.trim() ? nextTargetSid.trim() : null;
@@ -288,7 +295,8 @@ export class AdminCenterSession {
       override?: Partial<AdminBackendCapabilities>;
     } = {}
   ): Promise<AdminProbeLoadResult> {
-    const gen = this.invalidate(params.targetUserSid ?? null);
+    const accountsGen = ++this.accountsGeneration;
+    const gen = this.invalidateTarget(params.targetUserSid ?? null);
     const { override, elevatedRead } = params;
 
     if (
@@ -299,6 +307,7 @@ export class AdminCenterSession {
       return {
         stale: false,
         capabilities: { accounts: false, permissions: false, diagnostics: false },
+        legacyAccounts: true,
         accounts: null,
         permissions: null,
         diagnostics: null
@@ -306,35 +315,25 @@ export class AdminCenterSession {
     }
 
     let accountsData: AdminAccountsDto | null = null;
-    let detectedAccounts = false;
+    let accountsError: string | undefined;
+    let legacyAccounts = override?.accounts === false;
 
-    if (override?.accounts !== false) {
+    if (!legacyAccounts) {
       const accRes = await sendIpc<AdminAccountsDto>(ADMIN_IPC_ACTIONS.ACCOUNTS_QUERY, {});
-      if (gen !== this.generation) {
-        return { stale: true };
-      }
-      if (accRes.success && accRes.data) {
-        detectedAccounts = true;
+      if (accountsGen !== this.accountsGeneration) return { stale: true };
+      if (accRes.success && accRes.data && Array.isArray(accRes.data.accounts) &&
+          Array.isArray(accRes.data.limitations) && typeof accRes.data.canWrite === "boolean") {
         accountsData = accRes.data;
-      } else if (
-        override?.accounts === undefined &&
-        override?.permissions !== true &&
-        override?.diagnostics !== true &&
-        (isAdminFallbackErrorCode(accRes.errorCode) || !accRes.success)
-      ) {
-        return {
-          stale: false,
-          capabilities: { accounts: false, permissions: false, diagnostics: false },
-          accounts: null,
-          permissions: null,
-          diagnostics: null
-        };
+      } else if (override?.accounts === undefined && !accRes.success && isAdminFallbackErrorCode(accRes.errorCode)) {
+        legacyAccounts = true;
+      } else {
+        accountsError = accRes.error || "O WinLab recebeu uma resposta de contas inválida ou incompleta. Atualize a lista e tente novamente.";
       }
     }
 
     const queryPayload = buildAdminTargetQueryPayload(params.targetUserSid, elevatedRead);
-    const shouldQueryPerms = override?.permissions !== false && (detectedAccounts || override?.permissions === true);
-    const shouldQueryDiag = override?.diagnostics !== false && (detectedAccounts || override?.diagnostics === true);
+    const shouldQueryPerms = override?.permissions !== false && (!legacyAccounts || override?.permissions === true);
+    const shouldQueryDiag = override?.diagnostics !== false && (!legacyAccounts || override?.diagnostics === true);
 
     const [permRes, diagRes] = await Promise.all([
       shouldQueryPerms
@@ -345,9 +344,7 @@ export class AdminCenterSession {
         : Promise.resolve(null)
     ]);
 
-    if (gen !== this.generation) {
-      return { stale: true };
-    }
+    if (accountsGen !== this.accountsGeneration) return { stale: true };
 
     const permissionsData = permRes && permRes.success && permRes.data ? permRes.data : null;
     const diagnosticsData = diagRes && diagRes.success && diagRes.data ? diagRes.data : null;
@@ -355,14 +352,23 @@ export class AdminCenterSession {
     return {
       stale: false,
       capabilities: {
-        accounts: override?.accounts ?? detectedAccounts,
+        accounts: !legacyAccounts,
         permissions: override?.permissions ?? Boolean(permissionsData),
         diagnostics: override?.diagnostics ?? Boolean(diagnosticsData)
       },
       accounts: accountsData,
+      accountsError,
+      legacyAccounts,
+      targetStale: gen !== this.generation,
       permissions: permissionsData,
       diagnostics: diagnosticsData
     };
+  }
+
+  public async checkAccountsUnderUac(sendIpc: IpcSender) {
+    const gen = ++this.accountsGeneration;
+    const response = await sendIpc<AdminAccountsDto>(ADMIN_IPC_ACTIONS.ACCOUNTS_QUERY, { elevatedRead: true });
+    return gen === this.accountsGeneration ? response : null;
   }
 
   public async queryTarget(
@@ -374,7 +380,7 @@ export class AdminCenterSession {
       includeDiagnostics: boolean;
     }
   ): Promise<AdminTargetQueryResult> {
-    const gen = this.invalidate(params.targetUserSid ?? null);
+    const gen = this.invalidateTarget(params.targetUserSid ?? null);
     const payload = buildAdminTargetQueryPayload(params.targetUserSid, params.elevatedRead);
 
     const [permRes, diagRes] = await Promise.all([
@@ -437,6 +443,7 @@ export interface UnifiedAccountRow {
   canBePolicyTarget: boolean;
   groupSids: string[];
   source: "admin-contract" | "inventory";
+  identitySource?: AdminAccountDto["identitySource"];
 }
 
 function getRoleLabel(role: AdminAccountRole, classification: AccountPrivilegeClassification): string {
@@ -455,7 +462,7 @@ export function buildUnifiedAccountRows(
   localUsers: LocalUserDto[] | undefined | null,
   adminAccounts?: AdminAccountsDto | null
 ): UnifiedAccountRow[] {
-  if (adminAccounts && Array.isArray(adminAccounts.accounts) && adminAccounts.accounts.length > 0) {
+  if (adminAccounts && Array.isArray(adminAccounts.accounts)) {
     return adminAccounts.accounts.map((acc) => {
       const canBePolicyTarget =
         acc.enabled &&
@@ -475,6 +482,7 @@ export function buildUnifiedAccountRows(
         protected: acc.protected,
         canBePolicyTarget,
         groupSids: acc.groupSids,
+        identitySource: acc.identitySource,
         source: "admin-contract"
       };
     });

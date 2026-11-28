@@ -16,6 +16,7 @@ import type {
   RollbackResultDto,
   UpdateStatusDto
 } from "@/desktop/contracts";
+import { ACCOUNT_PASSWORD_ERROR, hasMatchingAccountCreateCredential } from "./account-create-credential";
 import { IPC_CONSTANTS } from "@/desktop/contracts";
 import type { PreflightSnapshotWithMessage } from "@/desktop/machine-data-session";
 import {
@@ -304,6 +305,8 @@ export function DesktopControlCenter({
   const [adminAccountsData, setAdminAccountsData] = useState<AdminAccountsDto | null>(
     initialAdminAccountsData
   );
+  const [legacyAccounts, setLegacyAccounts] = useState(adminCapabilitiesOverride?.accounts === false);
+  const [adminAccountsError, setAdminAccountsError] = useState<string | undefined>();
   const [adminPermissionsData, setAdminPermissionsData] = useState<AdminPermissionsDto | null>(
     initialAdminPermissionsData
   );
@@ -381,8 +384,8 @@ export function DesktopControlCenter({
   }, [policyStates]);
 
   const nonAdminUsers = useMemo<LocalUserDto[]>(() => {
-    if (adminCapabilities.accounts && adminAccountsData?.accounts?.length) {
-      return adminAccountsData.accounts
+    if (!legacyAccounts && (mode !== "Demo" || adminCapabilities.accounts)) {
+      return (adminAccountsData?.accounts ?? [])
         .filter(
           (acc) =>
             acc.enabled &&
@@ -400,7 +403,7 @@ export function DesktopControlCenter({
         }));
     }
     return getEligibleTargetUsers(inventory?.localUsers);
-  }, [adminCapabilities.accounts, adminAccountsData, inventory?.localUsers]);
+  }, [mode, legacyAccounts, adminCapabilities.accounts, adminAccountsData, inventory?.localUsers]);
 
   const selectedUserSid =
     externalSelectedUserSid !== undefined ? externalSelectedUserSid : localSelectedUserSid;
@@ -424,7 +427,7 @@ export function DesktopControlCenter({
     }
   }, [nonAdminUsers, selectedUserSid, onSelectUser]);
 
-  const realConnected = native && mode === "Real" && inventory?.isMock !== true && !scanError;
+  const realConnected = native && mode === "Real" && Boolean(inventory && !inventory.isMock) && !scanError;
   const demoConnected = mode === "Demo" && inventory !== null && !scanError;
   const canOperateAgent = realConnected || demoConnected;
 
@@ -460,6 +463,8 @@ export function DesktopControlCenter({
         permissions: adminCapabilitiesOverride?.permissions ?? false,
         diagnostics: adminCapabilitiesOverride?.diagnostics ?? false
       });
+      setLegacyAccounts(false);
+      setAdminAccountsError(undefined);
       setAdminAccountsData(null);
       setAdminPermissionsData(null);
       setAdminDiagnosticsData(null);
@@ -474,10 +479,26 @@ export function DesktopControlCenter({
     if (res.stale) return;
 
     setAdminCapabilities(res.capabilities);
+    setLegacyAccounts(res.legacyAccounts);
+    setAdminAccountsError(res.accountsError);
     setAdminAccountsData(res.accounts);
-    setAdminPermissionsData(res.permissions);
-    setAdminDiagnosticsData(res.diagnostics);
+    if (!res.targetStale) {
+      setAdminPermissionsData(res.permissions);
+      setAdminDiagnosticsData(res.diagnostics);
+    }
   }, [canOperateAgent, adminCapabilitiesOverride, sendIpc]);
+
+  const checkAccountsUnderUac = useCallback(async () => {
+    const result = await adminSessionRef.current?.checkAccountsUnderUac(sendIpc);
+    if (!result) return;
+    if (result.success && result.data?.elevatedRead === true && Array.isArray(result.data.accounts) &&
+        Array.isArray(result.data.limitations) && typeof result.data.canWrite === "boolean") {
+      setAdminAccountsData(result.data);
+      setAdminAccountsError(undefined);
+      return;
+    }
+    setFeedback({ tone: "error", message: result.error || "O executor não confirmou a leitura de contas sob UAC. Atualize a consulta." });
+  }, [sendIpc]);
 
   const refreshAdminTarget = useCallback(
     async (targetSid: string | null, elevatedRead = false) => {
@@ -491,8 +512,8 @@ export function DesktopControlCenter({
         includeDiagnostics: adminCapabilities.diagnostics
       });
       if (result.stale) return result;
-      if (result.permissions) setAdminPermissionsData(result.permissions);
-      if (result.diagnostics) setAdminDiagnosticsData(result.diagnostics);
+      if (adminCapabilities.permissions) setAdminPermissionsData(result.permissions);
+      if (adminCapabilities.diagnostics) setAdminDiagnosticsData(result.diagnostics);
       return result;
     },
     [canOperateAgent, adminCapabilities.permissions, adminCapabilities.diagnostics, sendIpc]
@@ -502,11 +523,15 @@ export function DesktopControlCenter({
     setNetworkEnvironment(null);
     setUpdateStatus(null);
     setAdminPermPreview(null);
+    setAccountPassword("");
+    setRepeatPassword("");
     if (canOperateAgent) {
       void refreshSystemDiagnostics();
       void refreshAdminCapabilitiesData();
     } else {
       adminSessionRef.current?.invalidate(null);
+      setLegacyAccounts(false);
+      setAdminAccountsError(undefined);
       setAdminAccountsData(null);
       setAdminPermissionsData(null);
       setAdminDiagnosticsData(null);
@@ -680,7 +705,6 @@ export function DesktopControlCenter({
         policies: displayPolicies
       });
 
-      adminSessionRef.current?.invalidate(nextSid);
       setLocalSelectedUserSid(nextSid);
       setPendingPolicies(transition.nextPendingPolicies);
       setDisplayPolicies(transition.invalidatedPolicies);
@@ -1165,10 +1189,10 @@ export function DesktopControlCenter({
   const handleCreateAccount = useCallback(
     async (event: React.FormEvent<HTMLFormElement>) => {
       event.preventDefault();
-      if (!canOperateAgent) {
+      if (!canOperateAgent || !legacyAccounts) {
         setFeedback({
           tone: "error",
-          message: "Conecte ao Windows no aplicativo instalado antes de criar contas locais."
+          message: "Atualize a consulta administrativa antes de criar contas locais."
         });
         return;
       }
@@ -1185,18 +1209,8 @@ export function DesktopControlCenter({
         });
         return;
       }
-      if (!accountPassword || accountPassword !== repeatPassword) {
-        setFeedback({
-          tone: "error",
-          message: "A senha e a confirmação de senha precisam coincidir."
-        });
-        return;
-      }
-      if (accountPassword.length < 8) {
-        setFeedback({
-          tone: "error",
-          message: "Use uma senha com pelo menos 8 caracteres."
-        });
+      if (!hasMatchingAccountCreateCredential(accountPassword, repeatPassword)) {
+        setFeedback({ tone: "error", message: `${ACCOUNT_PASSWORD_ERROR} Repita a mesma senha na confirmação.` });
         return;
       }
 
@@ -1231,11 +1245,8 @@ export function DesktopControlCenter({
             message: res.error || "Não foi possível criar a conta local."
           });
         }
-      } catch (err) {
-        setFeedback({
-          tone: "error",
-          message: err instanceof Error ? err.message : "Erro ao criar conta local."
-        });
+      } catch {
+        setFeedback({ tone: "error", message: "Erro ao criar conta local. Atualize a leitura antes de tentar novamente." });
       } finally {
         setAccountPassword("");
         setRepeatPassword("");
@@ -1244,6 +1255,7 @@ export function DesktopControlCenter({
     },
     [
       canOperateAgent,
+      legacyAccounts,
       accountName,
       accountPassword,
       repeatPassword,
@@ -1526,7 +1538,10 @@ export function DesktopControlCenter({
           <button
             type="button"
             className="wl-button secondary"
-            onClick={() => void onRefresh()}
+            onClick={async () => {
+              await onRefresh();
+              await Promise.all([refreshAdminCapabilitiesData(), refreshSystemDiagnostics()]);
+            }}
             disabled={isScanning || busy}
           >
             {isScanning ? "Consultando..." : "Atualizar leitura"}
@@ -1854,7 +1869,7 @@ export function DesktopControlCenter({
                   <small>
                     {driftSummary.hasDrift
                       ? `${driftSummary.driftedPolicies.length} divergência(s) detectada(s)`
-                      : preflightData?.readinessMessage || "Estados verificados diretamente no sistema"}
+                      : preflightData?.readinessMessage || "Diagnóstico pré-voo indisponível"}
                   </small>
                 </div>
                 <div>
@@ -1937,7 +1952,10 @@ export function DesktopControlCenter({
         {section === "accounts" && (
           <div className="wl-page-enter" key="page-accounts">
             <AccountsSectionView
+              key={mode}
               localUsers={inventory?.localUsers}
+              legacyAccounts={legacyAccounts}
+              adminAccountsError={adminAccountsError}
               adminAccountsData={adminAccountsData}
               adminCapabilities={adminCapabilities}
               canOperateAgent={canOperateAgent}
@@ -1962,6 +1980,7 @@ export function DesktopControlCenter({
                 await onRefresh();
                 await refreshAdminCapabilitiesData();
               }}
+              onCheckAccountsUnderUac={checkAccountsUnderUac}
               onNotify={setFeedback}
               sendIpc={sendIpc}
             />
@@ -2449,12 +2468,13 @@ export function DesktopControlCenter({
                   <div>
                     <h2>Sinais de gerenciamento e origem das políticas</h2>
                     <p>
-                      Domínio: {adminDiagnosticsData.management.domain} · Entra ID:{" "}
-                      {adminDiagnosticsData.management.entra}
-                      {adminDiagnosticsData.management.entraScope
-                        ? ` (${adminDiagnosticsData.management.entraScope})`
-                        : ""}{" "}
-                      · MDM: {adminDiagnosticsData.management.mdm}
+                      Domínio: {adminDiagnosticsData.management.domain}
+                      {adminDiagnosticsData.management.domainDiagnosticCode && ` (${adminDiagnosticsData.management.domainDiagnosticCode})`}
+                      {" · Entra ID: "}{adminDiagnosticsData.management.entra}
+                      {adminDiagnosticsData.management.entraScope && ` (${adminDiagnosticsData.management.entraScope})`}
+                      {adminDiagnosticsData.management.entraDiagnosticCode && ` (${adminDiagnosticsData.management.entraDiagnosticCode})`}
+                      {" · MDM: "}{adminDiagnosticsData.management.mdm}
+                      {adminDiagnosticsData.management.mdmDiagnosticCode && ` (${adminDiagnosticsData.management.mdmDiagnosticCode})`}
                     </p>
                   </div>
                 </div>
@@ -2745,7 +2765,7 @@ export function DesktopControlCenter({
                 </div>
               ) : (
                 <p className="wl-muted">
-                  WinLab Desktop v0.9.2 (Candidato de homologação).
+                  WinLab Desktop v0.9.3 (Candidato de homologação).
                 </p>
               )}
             </div>

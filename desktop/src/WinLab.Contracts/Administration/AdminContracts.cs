@@ -19,17 +19,30 @@ public static class AdminActions
 }
 
 public sealed record AdminAccountDto(string Name, string? Sid, bool Enabled, string Role,
-    string PrivilegeClassification, bool Protected, IReadOnlyList<string> GroupSids);
+    string PrivilegeClassification, bool Protected, IReadOnlyList<string> GroupSids)
+{
+    public string? IdentitySource { get; init; }
+}
 
 public sealed record AdminAccountsDto(IReadOnlyList<AdminAccountDto> Accounts, string? RecoverySid,
-    string RecoveryStatus, bool CanWrite, IReadOnlyList<string> Limitations);
+    string RecoveryStatus, bool CanWrite, IReadOnlyList<string> Limitations)
+{
+    public bool CanCheckUnderUac { get; init; }
+    public bool ElevatedRead { get; init; }
+}
 
 public sealed record AdminAccountPreviewDto(string Revision, string Scope, AdminAccountDto? Before,
     AdminAccountDto After, bool CanApply, IReadOnlyList<string> Limitations);
 
 public sealed record AdminAccountResultDto(AdminAccountDto Account, string Message);
 
-public sealed record AdminManagementDto(string Status, string Domain, string Entra, string Mdm, string? EntraScope = null);
+public sealed record AdminManagementDto(string Status, string Domain, string Entra, string Mdm, string? EntraScope = null)
+{
+    // Only a fixed label or numeric system status. Never tenant or user information.
+    public string? EntraDiagnosticCode { get; init; }
+    public string? DomainDiagnosticCode { get; init; }
+    public string? MdmDiagnosticCode { get; init; }
+}
 
 public sealed record AdminDiagnosticSignalDto(string Id, string Name, string Scope, string ObservedState,
     string Origin, string EffectiveState, string Detail);

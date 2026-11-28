@@ -53,10 +53,10 @@ namespace WinLab.Desktop.Services
                 var response = JsonSerializer.Deserialize<IpcResponse<object>>(responseJson);
                 return response ?? IpcResponse<object>.Fail(string.Empty, "Resposta vazia do executor.", "EMPTY_RESPONSE");
             }
-            catch (Exception ex)
+            catch (Exception)
             {
                 Disconnect();
-                return IpcResponse<object>.Fail(string.Empty, $"Erro de comunicação com executor elevado: {ex.Message}", "EXECUTOR_COMMUNICATION_ERROR");
+                return IpcResponse<object>.Fail(string.Empty, "O executor perdeu a conexão. Atualize a consulta antes de tentar novamente.", "EXECUTOR_COMMUNICATION_ERROR");
             }
             finally
             {
@@ -74,9 +74,9 @@ namespace WinLab.Desktop.Services
 
             Disconnect();
 
-            string? exePath = ExecutorInstallTrust.FindInstalledExecutor();
-            if (exePath == null)
-                return (false, ExecutorInstallTrust.ReadOnlyMessage, "TRUSTED_EXECUTOR_REQUIRED");
+            var installation = ExecutorInstallTrust.CheckInstalledExecutor();
+            if (installation.ExecutorPath is not string exePath)
+                return (false, installation.Message, installation.ErrorCode);
 
             string pipeId = Guid.NewGuid().ToString("N");
             string pipeName = $"WinLab_Exec_{pipeId}";
@@ -136,7 +136,20 @@ namespace WinLab.Desktop.Services
                 using var waitCts = new CancellationTokenSource(TimeSpan.FromSeconds(45));
                 using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, waitCts.Token);
 
-                await _serverStream.WaitForConnectionAsync(linkedCts.Token);
+                var connection = _serverStream.WaitForConnectionAsync(linkedCts.Token);
+                var exit = _executorProcess.WaitForExitAsync(linkedCts.Token);
+                await Task.WhenAny(connection, exit);
+                if (exit.IsCompletedSuccessfully && _executorProcess.HasExited)
+                {
+                    int code = _executorProcess.ExitCode;
+                    await linkedCts.CancelAsync();
+                    try { await connection; } catch (OperationCanceledException) { }
+                    Disconnect();
+                    return code == 5
+                        ? (false, "O executor recusou a autorização. Autorize no UAC com a mesma conta administrativa local usada para abrir o WinLab.", "EXECUTOR_AUTHORIZATION_REFUSED")
+                        : (false, $"O executor encerrou antes de confirmar o canal seguro (código {code}).", "EXECUTOR_EXITED");
+                }
+                await connection;
 
                 if (!GetNamedPipeClientProcessId(_serverStream.SafePipeHandle, out uint clientPid) ||
                     clientPid != (uint)_executorProcess.Id)
@@ -207,10 +220,10 @@ namespace WinLab.Desktop.Services
 
             try
             {
-                if (_executorProcess != null && !_executorProcess.HasExited)
+                if (_executorProcess != null)
                 {
-                    _executorProcess.Kill();
-                    _executorProcess.Dispose();
+                    using var executor = _executorProcess;
+                    if (!executor.HasExited) executor.Kill();
                 }
             }
             catch { }

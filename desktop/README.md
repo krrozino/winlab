@@ -36,3 +36,11 @@ dotnet build WinLab.sln -c Release
 dotnet test WinLab.sln -c Release
 ```
 
+
+### Criação de contas locais no piloto 0.9.3
+
+Use a instalação por máquina do Inno Setup em Program Files e abra o WinLab em uma sessão Windows de administrador local. A aba **Contas** identifica o impedimento quando a instalação, a autorização, o inventário ou o gerenciamento institucional não puderem ser confirmados. Quando disponível, **Verificar contas sob UAC** repete a leitura com o executor elevado. A prévia e a execução verificam novamente as condições. Um diagnóstico ainda inconclusivo mantém a escrita bloqueada.
+
+O WinLab valida senhas novas de 4 a 127 caracteres e exige confirmação idêntica. O Windows pode exigir comprimento, complexidade ou histórico mais rigorosos. Prefira senhas administrativas longas e exclusivas. Para designar a recuperação, use a credencial atual que o Windows aceita no logon local da conta administrativa. O mínimo de criação não se aplica à credencial existente.
+
+A evidência da Microlins e os casos de homologação estão em [Homologação física do Desktop 0.9.3](../docs/desktop-0.9.3-physical-validation.md).

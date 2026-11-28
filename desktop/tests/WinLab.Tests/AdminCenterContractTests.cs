@@ -50,6 +50,28 @@ public class AdminCenterContractTests
     }
 
     [Fact]
+    public void AccountReadCanRequestUacWithoutAddingElevationToThePlan()
+    {
+        using var query = JsonDocument.Parse("""{"type":"query","payload":{"elevatedRead":true}}""");
+        Assert.True(AdminRequest.Parse(AdminActions.AccountsQuery, query.RootElement).ElevatedRead);
+        using var preview = JsonDocument.Parse("""
+            {"type":"query","payload":{"operation":"Create","name":"aluno","role":"Student","elevatedRead":true}}
+            """);
+        var read = AdminRequest.Parse(AdminActions.AccountsPreview, preview.RootElement);
+        Assert.True(read.ElevatedRead);
+        Assert.Equal(new AdminAccountPlan("Create", "aluno", "Student"), read.AccountPlan);
+    }
+
+    [Theory]
+    [InlineData("""{"type":"query","payload":{"elevatedRead":"true"}}""")]
+    [InlineData("""{"type":"query","payload":{"elevatedRead":true,"password":"fixture"}}""")]
+    public void AccountReadRejectsInvalidElevationAndCredentials(string json)
+    {
+        using var document = JsonDocument.Parse(json);
+        Assert.Throws<ArgumentException>(() => AdminRequest.Parse(AdminActions.AccountsQuery, document.RootElement));
+    }
+
+    [Fact]
     public void PermissionPreviewCanRequestElevatedReadsWithoutChangingTheMutationPlan()
     {
         using var document = JsonDocument.Parse("""

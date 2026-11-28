@@ -103,15 +103,19 @@ namespace WinLab.Desktop.Services
                     if (!_isWindows)
                         return IpcResponse<object>.Fail(id, "Central administrativa disponível somente no Windows.", "PLATFORM_NOT_SUPPORTED");
 
-                    bool trusted = ExecutorInstallTrust.FindInstalledExecutor() != null
-                        && ExecutorInstallTrust.IsAdministrationStoreProtected();
+                    var installation = ExecutorInstallTrust.CheckInstalledExecutor(requireLocalAccount:
+                        action is AdminActions.AccountsQuery or AdminActions.AccountsPreview or AdminActions.AccountsApply
+                            or IpcConstants.ActionCreateLocalAccount);
+                    bool trusted = installation.Trusted && ExecutorInstallTrust.IsAdministrationStoreProtected();
                     return await _administration.HandleAsync(id, action, root, trusted, async () =>
                     {
                         var response = _executorClient is ElevatedExecutorClient executor
                             ? await executor.HandleRequestAsync(rawJson, freshElevation: true)
                             : await _executorClient.HandleRequestAsync(rawJson);
                         return EnsureReplyToId(response, id);
-                    });
+                    }, authorizationBlock: trusted ? null : installation.Message ??
+                        "O registro de administração do WinLab não pôde ser validado. Peça ao administrador que verifique as permissões da instalação Inno.",
+                        authorizationCode: trusted ? null : installation.ErrorCode ?? "ADMIN_STORE_UNTRUSTED");
                 }
 
                 if (ExpansionRequest.IsAction(action))

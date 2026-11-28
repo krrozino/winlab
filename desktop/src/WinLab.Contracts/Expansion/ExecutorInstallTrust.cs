@@ -13,6 +13,11 @@ using WinLab.Contracts.Administration;
 
 namespace WinLab.Contracts.Expansion;
 
+public sealed record ExecutorInstallationCheck(string? ExecutorPath, string? ErrorCode, string? Message)
+{
+    public bool Trusted => ExecutorPath != null;
+}
+
 public static class ExecutorInstallTrust
 {
     public const string ReadOnlyMessage =
@@ -26,20 +31,38 @@ public static class ExecutorInstallTrust
     private const int LimitedAdministrator = 3;
     private const uint TokenQueryAndDuplicate = 0x000A;
 
-    public static string? FindInstalledExecutor()
+    public static string? FindInstalledExecutor() => CheckInstalledExecutor().ExecutorPath;
+
+    public static ExecutorInstallationCheck CheckInstalledExecutor(bool requireLocalAccount = false)
     {
         if (!OperatingSystem.IsWindows() || !Environment.Is64BitProcess)
-            return null;
+            return new(null, "WINDOWS_X64_REQUIRED", "Abra o WinLab Desktop x64 instalado no Windows.");
 
         try
         {
+            var installation = CheckInstallation(Environment.ProcessPath);
+            if (!installation.Trusted) return installation;
             using var identity = WindowsIdentity.GetCurrent();
-            return IsAdministrativeAccount(identity) ? ResolveInstalledExecutor(Environment.ProcessPath) : null;
+            if (!IsAdministrativeAccount(identity) || (requireLocalAccount && !HasLocalAccount(identity)))
+                return new(null, "LOCAL_ADMIN_REQUIRED",
+                    "Entre no Windows com uma conta administrativa local e abra o WinLab novamente. O UAC precisa autorizar a mesma conta.");
+            return installation;
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or System.Security.SecurityException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException
+            or System.ComponentModel.Win32Exception or System.Security.SecurityException)
         {
-            return null;
+            return new(null, "INSTALLATION_CHECK_FAILED",
+                $"O Windows não conseguiu verificar a instalação ou a conta administrativa (0x{unchecked((uint)ex.HResult):X8}). Confira a instalação Inno e o logon do Windows.");
         }
+    }
+
+    [SupportedOSPlatform("windows")]
+    public static bool HasLocalAccount(WindowsIdentity identity)
+    {
+        var sid = identity.User;
+        if (sid == null || !AdminRequest.IsLocalSid(sid.Value)) return false;
+        string name = identity.Name;
+        return WindowsAdminAccountStore.ResolveLocalSid(name[(name.LastIndexOf('\\') + 1)..]) == sid.Value;
     }
 
     public static bool CanAcceptParent(int parentPid)
@@ -58,7 +81,7 @@ public static class ExecutorInstallTrust
                     return false;
             }
 
-            var installed = ResolveInstalledExecutor(process.MainModule?.FileName);
+            var installed = CheckInstallation(process.MainModule?.FileName).ExecutorPath;
             return installed != null && string.Equals(installed, Environment.ProcessPath, StringComparison.OrdinalIgnoreCase);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException
@@ -75,38 +98,55 @@ public static class ExecutorInstallTrust
             && elevationType == LimitedAdministrator);
 
     [SupportedOSPlatform("windows")]
-    private static string? ResolveInstalledExecutor(string? desktopPath)
+    private static ExecutorInstallationCheck CheckInstallation(string? desktopPath)
     {
+        string programFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+        string install = Path.Combine(programFiles, "WinLab");
+        if (!IsExpectedDesktopPath(programFiles, desktopPath))
+            return new(null, "INNO_INSTALLATION_REQUIRED",
+                "Abra o WinLab instalado por máquina com o instalador Inno em Program Files. A cópia portátil e o Velopack em AppData ficam em somente leitura.");
+
         using var machine = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
         using var publisher = machine.OpenSubKey(@"SOFTWARE\WinLab");
         using var metadata = machine.OpenSubKey(InstallKey);
-        if (publisher == null || !IsTrustedRegistryKey(publisher) || metadata == null || !IsTrustedRegistryKey(metadata))
-            return null;
-        string? digest = metadata.GetValue("ExecutorSha256") as string;
-        if (digest?.Length != 64) return null;
+        if (publisher == null || metadata == null || metadata.GetValue("ExecutorSha256") is not string { Length: 64 } digest)
+            return new(null, "INNO_METADATA_MISSING",
+                "Falta o registro de integridade do executor. Repare a instalação com o instalador Inno aprovado.");
+        if (!IsTrustedRegistryKey(publisher) || !IsTrustedRegistryKey(metadata))
+            return new(null, "INNO_REGISTRY_UNTRUSTED",
+                "O proprietário ou as permissões do registro de instalação não são confiáveis. Peça ao administrador que verifique a instalação Inno.");
 
-        var helper = Resolve(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), desktopPath, digest, IsProtectedPath, HashFile);
-        if (helper == null) return null;
-        var adjacent = Directory.EnumerateFiles(Path.GetDirectoryName(helper)!);
-        return adjacent.Where(path => path.EndsWith(".dll", StringComparison.OrdinalIgnoreCase)
+        var helper = Path.Combine(install, "WinLab.Executor.exe");
+        if (!File.Exists(helper))
+            return new(null, "EXECUTOR_FILE_MISSING",
+                "O instalador registrado está sem o WinLab.Executor.exe. Repare a instalação Inno e consulte o histórico de proteção do Windows.");
+        var adjacent = Directory.EnumerateFiles(install).Where(path => path.EndsWith(".dll", StringComparison.OrdinalIgnoreCase)
             || path.EndsWith(".runtimeconfig.json", StringComparison.OrdinalIgnoreCase)
-            || path.EndsWith(".deps.json", StringComparison.OrdinalIgnoreCase)).All(IsProtectedPath) ? helper : null;
+            || path.EndsWith(".deps.json", StringComparison.OrdinalIgnoreCase));
+        if (!new[] { programFiles, install, desktopPath!, helper }.Concat(adjacent).All(IsProtectedPath))
+            return new(null, "INNO_FILES_UNTRUSTED",
+                "A pasta ou os arquivos do WinLab estão redirecionados ou sem a proteção esperada. Peça ao administrador que verifique as permissões da instalação.");
+        if (!string.Equals(HashFile(helper), digest, StringComparison.OrdinalIgnoreCase))
+            return new(null, "EXECUTOR_DIGEST_MISMATCH",
+                "A integridade do executor não corresponde ao registro do instalador. Repare a instalação com o instalador Inno aprovado.");
+        return new(helper, null, null);
     }
 
     public static string? Resolve(string programFiles, string? desktop, string? digest,
         Func<string, bool> isProtected, Func<string, string> hash)
     {
-        if (!Path.IsPathFullyQualified(programFiles) || desktop == null || string.IsNullOrEmpty(digest))
+        if (!IsExpectedDesktopPath(programFiles, desktop) || string.IsNullOrEmpty(digest))
             return null;
 
         var install = Path.Combine(programFiles, "WinLab");
         var helper = Path.Combine(install, "WinLab.Executor.exe");
-        if (!string.Equals(Path.GetFullPath(desktop), Path.Combine(install, "WinLab.Desktop.exe"), StringComparison.OrdinalIgnoreCase))
-            return null;
-
-        return new[] { programFiles, install, desktop, helper }.All(isProtected)
+        return new[] { programFiles, install, desktop!, helper }.All(isProtected)
             && string.Equals(hash(helper), digest, StringComparison.OrdinalIgnoreCase) ? helper : null;
     }
+
+    private static bool IsExpectedDesktopPath(string programFiles, string? desktop) =>
+        Path.IsPathFullyQualified(programFiles) && desktop != null &&
+        string.Equals(Path.GetFullPath(desktop), Path.Combine(programFiles, "WinLab", "WinLab.Desktop.exe"), StringComparison.OrdinalIgnoreCase);
 
     public static bool IsPolicyStoreProtected()
     {

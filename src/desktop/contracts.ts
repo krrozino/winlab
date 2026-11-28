@@ -392,12 +392,15 @@ export interface AdminAccountDto {
   privilegeClassification: AccountPrivilegeClassification;
   protected: boolean;
   groupSids: string[];
+  identitySource?: "Local" | "Connected" | "Unknown";
 }
 
 export interface AdminAccountsDto {
   accounts: AdminAccountDto[];
   recoverySid: string | null;
   recoveryStatus: "NotDesignated" | "Observed" | "Inconclusive";
+  canCheckUnderUac?: boolean;
+  elevatedRead?: boolean;
   canWrite: boolean;
   limitations: string[];
 }
@@ -434,6 +437,9 @@ export interface AdminManagementDto {
   entra: ManagementEvidence;
   mdm: ManagementEvidence;
   entraScope?: "User" | "Machine" | null;
+  entraDiagnosticCode?: string | null;
+  domainDiagnosticCode?: string | null;
+  mdmDiagnosticCode?: string | null;
 }
 
 export type AdminPolicyOrigin = "WinLab" | "ExternalLocal" | "InstitutionalPossible" | "Inconclusive" | "None";
