@@ -16,6 +16,8 @@ A aprovação do piloto depende da validação em um computador Windows não cr�
 5. Se o diagnóstico apontar instalação não confiável, confira se o atalho aberto é o da instalação Inno em Program Files. Use o código da interface e os campos de registro e SHA-256 do JSON para distinguir executável ausente, metadados ausentes e integridade divergente. Se o Windows apontar gerenciamento institucional ou recusar a elevação, envie o resultado ao administrador responsável.
 6. Se a operação chegar ao Windows e falhar, envie o código nativo, o tipo de operação e o comprimento da senha utilizada. Registre se o Windows indica conta local, conta Microsoft pessoal ou conta corporativa/escolar em **Configurações → Contas**. Use somente os rótulos de tipo. Preserve senhas, PIN, endereços de e-mail, nomes de contas, SIDs, tenant e identificadores da máquina fora do relato.
 
+O JSON conserva o HRESULT nativo de Entra em `management.entra.hresult`. Os resultados `0x00000000` e `0x00000001` com ausência de dados de vínculo indicam que a consulta não encontrou vínculo. Os contadores dos grupos mostram o total de membros e quantos correspondem a contas do inventário local por SID, sem expor os SIDs.
+
 ## Casos para homologação
 
 Use contas de teste em uma estação autorizada. Faça a coleta somente leitura antes dos casos de alteração.

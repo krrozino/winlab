@@ -103,20 +103,30 @@ public sealed class WindowsAdminDiagnostics(IRegistryService registry)
             int result = NetGetAadJoinInformation(null, out var info);
             try
             {
-                // The documented absence of an Entra device or work account is S_OK with a null result.
-                if (result != 0) return ("Inconclusive", null, $"HRESULT 0x{unchecked((uint)result):X8}");
-                if (info == IntPtr.Zero) return ("NotDetected", null, null);
-                return Marshal.ReadInt32(info) switch
-                {
-                    1 => ("Detected", "Machine", null),
-                    2 => ("Detected", "User", null),
-                    _ => ("Inconclusive", null, "JOIN_TYPE_UNKNOWN")
-                };
+                return InterpretEntraJoinResult(result, info);
             }
             finally { if (info != IntPtr.Zero) NetFreeAadJoinInformation(info); }
         }
         catch (EntryPointNotFoundException) { return ("Inconclusive", null, "API_ENTRY_UNAVAILABLE"); }
         catch (DllNotFoundException) { return ("Inconclusive", null, "API_LIBRARY_UNAVAILABLE"); }
+    }
+
+    internal static (string State, string? Scope, string? DiagnosticCode) InterpretEntraJoinResult(int result, IntPtr info)
+    {
+        const int Success = 0;
+        const int SuccessWithoutResult = 1; // S_FALSE
+
+        // Some Windows builds return S_FALSE with a null join buffer for a standalone device.
+        if (info == IntPtr.Zero && result is Success or SuccessWithoutResult)
+            return ("NotDetected", null, null);
+        if (result != Success)
+            return ("Inconclusive", null, $"HRESULT 0x{unchecked((uint)result):X8}");
+        return Marshal.ReadInt32(info) switch
+        {
+            1 => ("Detected", "Machine", null),
+            2 => ("Detected", "User", null),
+            _ => ("Inconclusive", null, "JOIN_TYPE_UNKNOWN")
+        };
     }
 
     private static (string State, string? Code) GetMdmEvidence()
