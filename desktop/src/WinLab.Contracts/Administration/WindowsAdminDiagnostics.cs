@@ -20,12 +20,12 @@ public sealed class WindowsAdminDiagnostics(IRegistryService registry)
             return new("Inconclusive", "Inconclusive", "Inconclusive", "Inconclusive");
 
         string domain = GetDomainEvidence();
-        var (entra, entraScope) = GetEntraEvidence();
+        var (entra, entraScope, entraDiagnosticCode) = GetEntraEvidence();
         string mdm = GetMdmEvidence();
         string status = domain == "Detected" || entraScope == "Machine" || mdm == "Detected" ? "Detected"
             : domain == "NotDetected" && entra == "NotDetected" && mdm == "NotDetected" ? "NotDetected"
             : "Inconclusive";
-        return new(status, domain, entra, mdm, entraScope);
+        return new(status, domain, entra, mdm, entraScope) { EntraDiagnosticCode = entraDiagnosticCode };
     }
 
     public IReadOnlyList<AdminDiagnosticSignalDto> QuerySignals(AdminManagementDto management)
@@ -91,25 +91,27 @@ public sealed class WindowsAdminDiagnostics(IRegistryService registry)
         catch (Exception ex) when (MissingApi(ex)) { return "Inconclusive"; }
     }
 
-    private static (string State, string? Scope) GetEntraEvidence()
+    private static (string State, string? Scope, string? DiagnosticCode) GetEntraEvidence()
     {
         try
         {
             int result = NetGetAadJoinInformation(null, out var info);
             try
             {
-                if (result != 0) return ("Inconclusive", null);
-                if (info == IntPtr.Zero) return ("NotDetected", null);
+                // The documented absence of an Entra device or work account is S_OK with a null result.
+                if (result != 0) return ("Inconclusive", null, $"HRESULT 0x{unchecked((uint)result):X8}");
+                if (info == IntPtr.Zero) return ("NotDetected", null, null);
                 return Marshal.ReadInt32(info) switch
                 {
-                    1 => ("Detected", "Machine"),
-                    2 => ("Detected", "User"),
-                    _ => ("Inconclusive", null)
+                    1 => ("Detected", "Machine", null),
+                    2 => ("Detected", "User", null),
+                    _ => ("Inconclusive", null, "JOIN_TYPE_UNKNOWN")
                 };
             }
             finally { if (info != IntPtr.Zero) NetFreeAadJoinInformation(info); }
         }
-        catch (Exception ex) when (MissingApi(ex)) { return ("Inconclusive", null); }
+        catch (EntryPointNotFoundException) { return ("Inconclusive", null, "API_ENTRY_UNAVAILABLE"); }
+        catch (DllNotFoundException) { return ("Inconclusive", null, "API_LIBRARY_UNAVAILABLE"); }
     }
 
     private static string GetMdmEvidence()
