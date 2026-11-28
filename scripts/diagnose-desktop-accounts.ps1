@@ -55,8 +55,9 @@ function Get-Management {
     $pointer = [IntPtr]::Zero
     try {
         $result = [WinLabAccountDiagnostic]::NetGetAadJoinInformation($null, [ref]$pointer)
-        if ($result -ne 0) { $entra.code = '0x{0:X8}' -f $result }
-        elseif ($pointer -eq [IntPtr]::Zero) { $entra.state = 'NotDetected' }
+        $entra.hresult = '0x{0:X8}' -f $result
+        if ($pointer -eq [IntPtr]::Zero -and $result -in 0, 1) { $entra.state = 'NotDetected' }
+        elseif ($result -ne 0) { $entra.code = $entra.hresult }
         else {
             switch ([Runtime.InteropServices.Marshal]::ReadInt32($pointer)) {
                 1 { $entra.state = 'Detected'; $entra.scope = 'Machine' }
@@ -78,11 +79,14 @@ function Get-Management {
     [ordered]@{ domain = $domain; entra = $entra; mdm = $mdm }
 }
 
-function Get-GroupEvidence([string]$Sid) {
+function Get-GroupEvidence([string]$Sid, [Collections.Generic.HashSet[string]]$LocalUserSids) {
     try {
         $group = Get-LocalGroup -SID $Sid
         $members = @(Get-LocalGroupMember -Group $group)
-        [ordered]@{ state = 'Read'; memberCount = $members.Count; nonUserCount = @($members | Where-Object ObjectClass -ne 'User').Count }
+        $localUserMemberCount = if ($null -ne $LocalUserSids) {
+            @($members | Where-Object { $null -ne $_.SID -and $LocalUserSids.Contains($_.SID.Value) }).Count
+        }
+        [ordered]@{ state = 'Read'; memberCount = $members.Count; localUserMemberCount = $localUserMemberCount }
     } catch {
         [ordered]@{ state = 'Inconclusive'; code = Get-Code $_.Exception }
     }
@@ -90,21 +94,25 @@ function Get-GroupEvidence([string]$Sid) {
 
 function Get-Inventory([string]$CurrentSid) {
     $result = [ordered]@{ state = 'Inconclusive'; currentAccountSource = 'Unknown'; sourceCounts = @{} }
+    $localUserSids = $null
     try {
         $users = @(Get-LocalUser)
-        $result.state = 'Read'
+        $userSids = [Collections.Generic.HashSet[string]]::new()
         $result.accountCount = $users.Count
         foreach ($user in $users) {
             $source = [string]$user.PrincipalSource
             if ($source -notin 'Local', 'MicrosoftAccount', 'ActiveDirectory', 'AzureAD') { $source = 'Unknown' }
             $result.sourceCounts[$source] = 1 + [int]$result.sourceCounts[$source]
+            [void]$userSids.Add($user.SID.Value)
             if ($user.SID.Value -eq $CurrentSid) { $result.currentAccountSource = $source }
         }
+        $localUserSids = $userSids
+        $result.state = 'Read'
     } catch {
         $result.code = Get-Code $_.Exception
     }
-    $result.administrators = Get-GroupEvidence 'S-1-5-32-544'
-    $result.users = Get-GroupEvidence 'S-1-5-32-545'
+    $result.administrators = Get-GroupEvidence 'S-1-5-32-544' $localUserSids
+    $result.users = Get-GroupEvidence 'S-1-5-32-545' $localUserSids
     $result
 }
 

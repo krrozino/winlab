@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Runtime.InteropServices;
 using WinLab.Contracts.Administration;
 using Xunit;
 
@@ -100,6 +101,35 @@ public class AdminAccountsTests
 
         Assert.False(service.Preview(plan, true).CanApply);
         Assert.Throws<InvalidOperationException>(() => service.Apply(plan, "", Credential));
+    }
+
+    [Theory]
+    [InlineData(0, null, "NotDetected", null, null)]
+    [InlineData(1, null, "NotDetected", null, null)]
+    [InlineData(0, 1, "Detected", "Machine", null)]
+    [InlineData(0, 2, "Detected", "User", null)]
+    [InlineData(0, 0, "Inconclusive", null, "JOIN_TYPE_UNKNOWN")]
+    [InlineData(1, 2, "Inconclusive", null, "HRESULT 0x00000001")]
+    [InlineData(2, null, "Inconclusive", null, "HRESULT 0x00000002")]
+    [InlineData(unchecked((int)0x80070005), null, "Inconclusive", null, "HRESULT 0x80070005")]
+    public void EntraProbeRequiresAnExpectedResultAndJoinBuffer(
+        int result, int? joinType, string state, string? scope, string? diagnosticCode)
+    {
+        IntPtr buffer = IntPtr.Zero;
+        try
+        {
+            if (joinType is int type)
+            {
+                buffer = Marshal.AllocHGlobal(sizeof(int));
+                Marshal.WriteInt32(buffer, type);
+            }
+
+            Assert.Equal((state, scope, diagnosticCode), WindowsAdminDiagnostics.InterpretEntraJoinResult(result, buffer));
+        }
+        finally
+        {
+            if (buffer != IntPtr.Zero) Marshal.FreeHGlobal(buffer);
+        }
     }
 
     [Theory]
