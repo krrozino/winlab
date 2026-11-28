@@ -2,7 +2,7 @@
 ; Gera o instalador autocontido WinLabSetup-{versão}-x64.exe para Windows x64
 
 #define MyAppName "WinLab Desktop"
-#define MyAppVersion "0.9.2"
+#define MyAppVersion "0.9.3"
 #define MyAppPublisher "WinLab Project"
 #define MyAppURL "https://github.com/krrozino/winlab"
 #define MyAppExeName "WinLab.Desktop.exe"

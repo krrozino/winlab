@@ -1,4 +1,5 @@
 using System;
+using WinLab.Contracts.Administration;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -51,7 +52,7 @@ namespace WinLab.Agent.Mock
             await Task.Yield();
 
             var shellCheck = SecurityValidator.ValidateNoArbitraryShell(rawJson);
-            if (!shellCheck.IsSafe)
+            if (!shellCheck.IsSafe && !AdminRequest.IsTypedEnvelope(rawJson))
             {
                 return IpcResponse<object>.Fail(string.Empty, shellCheck.Error!, "FORBIDDEN_SHELL_INJECTION");
             }
@@ -194,9 +195,9 @@ namespace WinLab.Agent.Mock
                             return IpcResponse<object>.Fail(id, "O nome da conta deve ter entre 1 e 20 caracteres.", "ACCOUNT_CREATE_FAILED");
                         }
 
-                        if (password.Length < 8)
+                        if (!AccountCredential.IsValidForCreation(password))
                         {
-                            return IpcResponse<object>.Fail(id, "Use uma senha com pelo menos 8 caracteres.", "ACCOUNT_CREATE_FAILED");
+                            return IpcResponse<object>.Fail(id, AccountCredential.CreateError, "ACCOUNT_CREATE_FAILED");
                         }
 
                         if (_localUsers.Any(u => string.Equals(u.Name, name, StringComparison.OrdinalIgnoreCase)))

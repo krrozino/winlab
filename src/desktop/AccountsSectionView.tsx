@@ -2,7 +2,15 @@
 
 import { useState } from "react";
 import type { IpcResponse, LocalUserDto } from "./contracts";
-import { hasMatchingAccountCreateCredential } from "./account-create-credential";
+import {
+  ACCOUNT_PASSWORD_ERROR,
+  ACCOUNT_PASSWORD_MAX,
+  ACCOUNT_PASSWORD_MIN,
+  ADMIN_PASSWORD_RECOMMENDED_MIN,
+  SHORT_ADMIN_PASSWORD_WARNING,
+  hasMatchingAccountCreateCredential,
+  isValidRecoveryCredential
+} from "./account-create-credential";
 import {
   ADMIN_IPC_ACTIONS,
   buildUnifiedAccountRows,
@@ -18,6 +26,8 @@ import {
 export interface AccountsSectionViewProps {
   localUsers: LocalUserDto[] | undefined;
   adminAccountsData: AdminAccountsDto | null;
+  legacyAccounts: boolean;
+  adminAccountsError?: string;
   adminCapabilities: AdminBackendCapabilities;
   canOperateAgent: boolean;
   isScanning: boolean;
@@ -35,6 +45,7 @@ export interface AccountsSectionViewProps {
   onRepeatPasswordChange: (password: string) => void;
   onCreateLegacyAccount: (event: React.FormEvent<HTMLFormElement>) => void | Promise<void>;
   onRefreshAccounts: () => void | Promise<void>;
+  onCheckAccountsUnderUac: () => Promise<void>;
   onNotify: (feedback: { tone: "success" | "error" | "warning"; message: string }) => void;
   sendIpc: <T>(action: string, payload?: unknown) => Promise<IpcResponse<T>>;
 }
@@ -42,6 +53,8 @@ export interface AccountsSectionViewProps {
 export function AccountsSectionView({
   localUsers,
   adminAccountsData,
+  legacyAccounts,
+  adminAccountsError,
   adminCapabilities,
   canOperateAgent,
   isScanning,
@@ -59,6 +72,7 @@ export function AccountsSectionView({
   onRepeatPasswordChange,
   onCreateLegacyAccount,
   onRefreshAccounts,
+  onCheckAccountsUnderUac,
   onNotify,
   sendIpc
 }: AccountsSectionViewProps) {
@@ -68,7 +82,11 @@ export function AccountsSectionView({
   const [recoveryPassword, setRecoveryPassword] = useState("");
   const [localBusy, setLocalBusy] = useState(false);
 
-  const unifiedRows = buildUnifiedAccountRows(localUsers, adminAccountsData);
+  const unifiedRows = buildUnifiedAccountRows(legacyAccounts ? localUsers : null, adminAccountsData);
+  const effectiveBusy = busy || localBusy || isScanning;
+  const adminCanWrite = legacyAccounts || adminAccountsData?.canWrite === true;
+  const isRecoveryPreview = pendingPlan?.operation === "ProtectRecovery";
+  const isCreatePreview = pendingPlan?.operation === "Create";
   const eligibleTargets = unifiedRows.filter((row) => row.canBePolicyTarget);
   const recoveryAccount = unifiedRows.find((row) => row.role === "Recovery") ?? null;
   const adminCount = unifiedRows.filter(
@@ -77,24 +95,43 @@ export function AccountsSectionView({
   const studentCount = unifiedRows.filter((row) => row.role === "Student").length;
   const canConfirmCreate = hasMatchingAccountCreateCredential(accountPassword, repeatPassword);
 
+  function clearCredentials() {
+    onAccountPasswordChange("");
+    onRepeatPasswordChange("");
+    setRecoveryPassword("");
+  }
+
+  function dismissPreview() {
+    setAdminPreview(null);
+    setPendingPlan(null);
+    setPendingActionLabel(null);
+  }
+
   async function requestAccountPreview(plan: AdminAccountPlan, actionLabel: string) {
+    if (effectiveBusy || !adminCanWrite || !canOperateAgent) return;
+    dismissPreview();
     setLocalBusy(true);
     try {
       const previewRes = await sendIpc<AdminAccountPreviewDto>(
         ADMIN_IPC_ACTIONS.ACCOUNTS_PREVIEW,
-        plan
+        adminAccountsData?.elevatedRead ? { ...plan, elevatedRead: true } : plan
       );
       if (!previewRes.success || !previewRes.data) {
+        clearCredentials();
         onNotify({
           tone: "error",
           message: previewRes.error || "Não foi possível gerar a prévia da operação na conta."
         });
         return;
       }
+      if (!previewRes.data.canApply) clearCredentials();
       setRecoveryPassword("");
       setPendingPlan(plan);
       setAdminPreview(previewRes.data);
       setPendingActionLabel(actionLabel);
+    } catch {
+      clearCredentials();
+      onNotify({ tone: "error", message: "A prévia ficou indisponível. Atualize a leitura e tente novamente." });
     } finally {
       setLocalBusy(false);
     }
@@ -102,7 +139,8 @@ export function AccountsSectionView({
 
   async function handleAdminCreatePreview(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!adminCapabilities.accounts) {
+    if (effectiveBusy || !canOperateAgent || !adminCanWrite || isCreatePreview) return;
+    if (legacyAccounts) {
       await onCreateLegacyAccount(event);
       return;
     }
@@ -118,7 +156,7 @@ export function AccountsSectionView({
     if (!canConfirmCreate) {
       onNotify({
         tone: "error",
-        message: "Informe uma senha com mínimo de 8 caracteres e confirme corretamente."
+        message: `${ACCOUNT_PASSWORD_ERROR} Repita a mesma senha na confirmação.`
       });
       return;
     }
@@ -131,7 +169,8 @@ export function AccountsSectionView({
   }
 
   async function handleConfirmAdminAccountPreview() {
-    if (!adminPreview || !pendingPlan || (pendingPlan.operation === "Create" && !canConfirmCreate)) return;
+    if (effectiveBusy || !canOperateAgent || !adminCanWrite || !adminPreview?.canApply || !pendingPlan ||
+        (isCreatePreview && !canConfirmCreate) || (isRecoveryPreview && !isValidRecoveryCredential(recoveryPassword))) return;
     setLocalBusy(true);
     try {
       let payload: AdminAccountApplyPayload;
@@ -154,12 +193,12 @@ export function AccountsSectionView({
         };
       }
 
-      const res = await sendIpc<AdminAccountResultDto>(ADMIN_IPC_ACTIONS.ACCOUNTS_APPLY, payload);
+      const response = sendIpc<AdminAccountResultDto>(ADMIN_IPC_ACTIONS.ACCOUNTS_APPLY, payload);
+      clearCredentials();
+      const res = await response;
       if (res.success && res.data) {
         const appliedOperation = pendingPlan.operation;
-        setAdminPreview(null);
-        setPendingPlan(null);
-        setPendingActionLabel(null);
+        dismissPreview();
         if (appliedOperation === "Create") {
           onAccountNameChange("");
         }
@@ -176,22 +215,34 @@ export function AccountsSectionView({
           message: res.data.message || `Operação concluída para '${res.data.account.name}'.`
         });
       } else {
-        onNotify({
-          tone: "error",
-          message: res.error || "Falha ao aplicar alteração da conta."
-        });
+        if (["ADMIN_PRECONDITION", "INSTITUTIONAL_ACCOUNT_MANAGEMENT", "IPC_TIMEOUT", "EXECUTOR_COMMUNICATION_ERROR", "ADMIN_UNKNOWN_RESULT"]
+          .includes(res.errorCode ?? "")) {
+          dismissPreview();
+          await onRefreshAccounts();
+        }
+        onNotify({ tone: "error", message: res.error || "Falha ao aplicar alteração da conta." });
       }
+    } catch {
+      dismissPreview();
+      onNotify({ tone: "error", message: "A operação ficou sem confirmação. Atualize a lista de contas antes de tentar novamente." });
     } finally {
-      onAccountPasswordChange("");
-      onRepeatPasswordChange("");
-      setRecoveryPassword("");
+      clearCredentials();
       setLocalBusy(false);
     }
   }
 
-  const effectiveBusy = busy || localBusy;
-  const adminCanWrite = adminCapabilities.accounts ? Boolean(adminAccountsData?.canWrite) : true;
-  const isRecoveryPreview = pendingPlan?.operation === "ProtectRecovery";
+  async function verifyUnderUac() {
+    dismissPreview();
+    clearCredentials();
+    setLocalBusy(true);
+    try {
+      await onCheckAccountsUnderUac();
+    } catch {
+      onNotify({ tone: "error", message: "A consulta sob UAC ficou indisponível. Atualize a lista de contas e tente novamente." });
+    } finally {
+      setLocalBusy(false);
+    }
+  }
 
   return (
     <div className="wl-section-content">
@@ -209,7 +260,7 @@ export function AccountsSectionView({
           <strong>{recoveryAccount ? recoveryAccount.name : "Não designado"}</strong>
           <small>
             {adminCapabilities.accounts
-              ? `Status do contrato: ${adminAccountsData?.recoveryStatus ?? "NotDesignated"}`
+              ? `Status da recuperação: ${adminAccountsData?.recoveryStatus ?? "Inconclusive"}`
               : "Contrato dedicado de recuperação indisponível nesta versão do backend."}
           </small>
         </div>
@@ -265,7 +316,20 @@ export function AccountsSectionView({
               Classificação de privilégios verificada no Windows. Contas administrativas e contas com privilégio incerto não são selecionadas como alvo por usuário (políticas HKLM afetam toda a estação).
             </p>
           </div>
-          <span className="wl-policy-count">{unifiedRows.length} conta(s)</span>
+          <div className="wl-head-actions">
+            <span className="wl-policy-count">{unifiedRows.length} conta(s)</span>
+            <button type="button" className="wl-button secondary" disabled={effectiveBusy}
+              onClick={async () => {
+                dismissPreview();
+                clearCredentials();
+                setLocalBusy(true);
+                try { await onRefreshAccounts(); }
+                catch { onNotify({ tone: "error", message: "Não foi possível atualizar a lista de contas." }); }
+                finally { setLocalBusy(false); }
+              }}>
+              Atualizar lista
+            </button>
+          </div>
         </div>
 
         {adminCapabilities.accounts && adminAccountsData && adminAccountsData.limitations.length > 0 && (
@@ -288,6 +352,7 @@ export function AccountsSectionView({
                 Boolean(user.sid) &&
                 user.enabled &&
                 user.privilegeClassification === "Administrator" &&
+                user.groupSids.includes("S-1-5-32-544") &&
                 (user.role === "Unmanaged" || user.role === "Recovery");
               const canToggleStudentEnabled =
                 adminCapabilities.accounts &&
@@ -302,6 +367,8 @@ export function AccountsSectionView({
                     <strong>{user.name}</strong>
                     <small>
                       {user.enabled ? "Ativa" : "Desativada"} · SID: {user.sid || "Não informado"}
+                      {user.identitySource === "Connected" && " · Vinculada a uma identidade online"}
+                      {user.identitySource === "Unknown" && " · Vínculo de identidade não confirmado"}
                       {user.classificationDetail ? ` · ${user.classificationDetail}` : ""}
                     </small>
                   </div>
@@ -375,13 +442,14 @@ export function AccountsSectionView({
           <div>
             <h2>Criar nova conta local</h2>
             <p>
-              A senha é enviada apenas no momento da execução para a API nativa do Windows e limpa da memória imediatamente após o envio.
+              Crie uma conta do Windows neste computador. Uma conta Microsoft usa uma identidade online. Para recuperação, use a senha atual que o Windows aceita no logon local.
+              A senha informada é usada apenas durante a operação. A política de senhas do Windows continua valendo.
             </p>
           </div>
           <span className="wl-scope-tag">
             {adminCapabilities.accounts
               ? "Contrato administrativo v2 ativo"
-              : "Compatível com accounts.create_local"}
+              : legacyAccounts ? "Fluxo de compatibilidade" : "Consulta administrativa pendente"}
           </span>
         </div>
 
@@ -391,6 +459,7 @@ export function AccountsSectionView({
               type="button"
               className={accountRole === "standard" ? "chosen" : ""}
               onClick={() => onAccountRoleChange("standard")}
+              disabled={effectiveBusy || isCreatePreview}
             >
               <span>Aluno (Conta comum)</span>
               <small>Sem privilégios administrativos. Recebe permissões por usuário no laboratório.</small>
@@ -399,6 +468,7 @@ export function AccountsSectionView({
               type="button"
               className={accountRole === "admin" ? "chosen" : ""}
               onClick={() => onAccountRoleChange("admin")}
+              disabled={effectiveBusy || isCreatePreview}
             >
               <span>Superadmin (Administrador)</span>
               <small>
@@ -429,11 +499,11 @@ export function AccountsSectionView({
                 placeholder={accountRole === "admin" ? "Ex.: SuperadminLab" : "Ex.: Aluno01"}
                 value={accountName}
                 onChange={(e) => onAccountNameChange(e.target.value)}
-                disabled={effectiveBusy}
+                disabled={effectiveBusy || isCreatePreview}
               />
             </label>
             <label>
-              Senha inicial (mínimo 8 caracteres)
+              Senha inicial ({ACCOUNT_PASSWORD_MIN} a {ACCOUNT_PASSWORD_MAX} caracteres)
               <input
                 type="password"
                 autoComplete="new-password"
@@ -454,11 +524,15 @@ export function AccountsSectionView({
             </label>
           </div>
 
+          {accountRole === "admin" && accountPassword.length > 0 &&
+            accountPassword.length < ADMIN_PASSWORD_RECOMMENDED_MIN && (
+              <p className="wl-requires-action" role="status">{SHORT_ADMIN_PASSWORD_WARNING}</p>
+          )}
           <div className="wl-head-actions">
             <button
               type="submit"
               className="wl-button primary"
-              disabled={effectiveBusy || !canOperateAgent || !adminCanWrite}
+              disabled={effectiveBusy || !canOperateAgent || !adminCanWrite || isCreatePreview}
             >
               {effectiveBusy
                 ? "Processando..."
@@ -473,12 +547,20 @@ export function AccountsSectionView({
             )}
             {canOperateAgent && !adminCanWrite && (
               <small className="wl-muted" role="status">
-                {adminAccountsData
+                {adminAccountsError ?? (adminAccountsData
                   ? "Criação indisponível. Consulte as condições administrativas acima."
-                  : "O WinLab ainda não confirmou a autorização para criar contas."}
+                  : "Aguardando a consulta administrativa. Atualize a lista se a consulta continuar indisponível.")}
               </small>
             )}
+            {canOperateAgent && adminAccountsData?.canCheckUnderUac && (
+              <button type="button" className="wl-button secondary" disabled={effectiveBusy} onClick={() => void verifyUnderUac()}>
+                Verificar contas sob UAC
+              </button>
+            )}
           </div>
+          {adminAccountsData?.elevatedRead && (
+            <p className="wl-muted" role="status">Leitura feita sob UAC. A prévia repete a verificação e qualquer alteração exige nova autorização.</p>
+          )}
         </form>
 
         {adminPreview && pendingPlan && (
@@ -524,9 +606,8 @@ export function AccountsSectionView({
                 type="button"
                 className="wl-button secondary"
                 onClick={() => {
-                  setAdminPreview(null);
-                  setPendingPlan(null);
-                  setRecoveryPassword("");
+                  dismissPreview();
+                  clearCredentials();
                 }}
                 disabled={effectiveBusy}
               >
@@ -538,9 +619,10 @@ export function AccountsSectionView({
                 onClick={() => void handleConfirmAdminAccountPreview()}
                 disabled={
                   effectiveBusy ||
+                  !canOperateAgent ||
                   !adminPreview.canApply ||
                   !adminCanWrite ||
-                  (isRecoveryPreview && recoveryPassword.length < 1) ||
+                  (isRecoveryPreview && !isValidRecoveryCredential(recoveryPassword)) ||
                   (pendingPlan.operation === "Create" && !canConfirmCreate)
                 }
               >
@@ -548,7 +630,7 @@ export function AccountsSectionView({
               </button>
               {pendingPlan.operation === "Create" && !canConfirmCreate && (
                 <small className="wl-muted" role="status">
-                  Para confirmar, informe novamente a senha inicial de no mínimo 8 caracteres e repita-a.
+                  Para confirmar, informe novamente a senha inicial de {ACCOUNT_PASSWORD_MIN} a {ACCOUNT_PASSWORD_MAX} caracteres e repita-a.
                 </small>
               )}
             </div>

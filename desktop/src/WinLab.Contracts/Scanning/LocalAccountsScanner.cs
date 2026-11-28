@@ -88,61 +88,52 @@ namespace WinLab.Contracts.Scanning
             }
 
             var users = new List<EnumeratedLocalUser>();
-            IntPtr bufPtr = IntPtr.Zero;
-
+            uint resumeHandle = 0;
+            uint status;
+            var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             try
             {
-                uint entriesRead = 0;
-                uint totalEntries = 0;
-                uint resumeHandle = 0;
-
-                uint status = WindowsAccountPrivilegeHelper.NativeNetApi.NetUserEnum(
-                    null,
-                    1,
-                    WindowsAccountPrivilegeHelper.NativeNetApi.FILTER_NORMAL_ACCOUNT,
-                    out bufPtr,
-                    WindowsAccountPrivilegeHelper.NativeNetApi.MAX_PREFERRED_LENGTH,
-                    out entriesRead,
-                    out totalEntries,
-                    ref resumeHandle
-                );
-
-                if (status != 0 || (entriesRead > 0 && bufPtr == IntPtr.Zero))
+                do
                 {
-                    return (false, Array.Empty<EnumeratedLocalUser>(), $"NetUserEnum falhou com código Win32 {status}.");
-                }
+                    uint previousHandle = resumeHandle;
+                    status = WindowsAccountPrivilegeHelper.NativeNetApi.NetUserEnum(
+                        null, 1, WindowsAccountPrivilegeHelper.NativeNetApi.FILTER_NORMAL_ACCOUNT,
+                        out var buffer, WindowsAccountPrivilegeHelper.NativeNetApi.MAX_PREFERRED_LENGTH,
+                        out uint entriesRead, out _, ref resumeHandle);
 
-                if (bufPtr != IntPtr.Zero)
-                {
-                    int structSize = Marshal.SizeOf<WindowsAccountPrivilegeHelper.NativeNetApi.USER_INFO_1>();
-                    for (int i = 0; i < entriesRead; i++)
+                    try
                     {
-                        IntPtr currentPtr = IntPtr.Add(bufPtr, i * structSize);
-                        var user = Marshal.PtrToStructure<WindowsAccountPrivilegeHelper.NativeNetApi.USER_INFO_1>(currentPtr);
+                        if (status is not (0 or WindowsAccountPrivilegeHelper.NativeNetApi.ErrorMoreData))
+                            return (false, Array.Empty<EnumeratedLocalUser>(), $"NetUserEnum falhou com código Win32 {status}.");
+                        if ((entriesRead > 0 && buffer == IntPtr.Zero) ||
+                            (status != 0 && (entriesRead == 0 || resumeHandle == previousHandle)))
+                            return (false, Array.Empty<EnumeratedLocalUser>(), "NetUserEnum retornou uma página incompleta.");
 
-                        string name = user.usri1_name ?? string.Empty;
-                        if (string.IsNullOrWhiteSpace(name)) continue;
+                        int structSize = Marshal.SizeOf<WindowsAccountPrivilegeHelper.NativeNetApi.USER_INFO_1>();
+                        for (int i = 0; i < entriesRead; i++)
+                        {
+                            var user = Marshal.PtrToStructure<WindowsAccountPrivilegeHelper.NativeNetApi.USER_INFO_1>(
+                                IntPtr.Add(buffer, i * structSize));
+                            string name = user.usri1_name ?? string.Empty;
+                            if (string.IsNullOrWhiteSpace(name) || !names.Add(name))
+                                return (false, Array.Empty<EnumeratedLocalUser>(), "NetUserEnum retornou uma conta sem nome ou duplicada.");
 
-                        bool isEnabled = (user.usri1_flags & WindowsAccountPrivilegeHelper.NativeNetApi.UF_ACCOUNTDISABLE) == 0;
-                        bool isPrivAdmin = user.usri1_priv == WindowsAccountPrivilegeHelper.NativeNetApi.USER_PRIV_ADMIN;
-                        string? sid = WindowsAccountPrivilegeHelper.ResolveUserSid(name);
-
-                        users.Add(new EnumeratedLocalUser(name, isEnabled, isPrivAdmin, sid));
+                            bool enabled = (user.usri1_flags & WindowsAccountPrivilegeHelper.NativeNetApi.UF_ACCOUNTDISABLE) == 0;
+                            bool admin = user.usri1_priv == WindowsAccountPrivilegeHelper.NativeNetApi.USER_PRIV_ADMIN;
+                            users.Add(new(name, enabled, admin, WindowsAccountPrivilegeHelper.ResolveUserSid(name)));
+                        }
                     }
-                }
+                    finally
+                    {
+                        if (buffer != IntPtr.Zero) WindowsAccountPrivilegeHelper.NativeNetApi.NetApiBufferFree(buffer);
+                    }
+                } while (status == WindowsAccountPrivilegeHelper.NativeNetApi.ErrorMoreData);
 
                 return (true, users, null);
             }
             catch (Exception ex)
             {
-                return (false, Array.Empty<EnumeratedLocalUser>(), $"Exceção ao enumerar contas locais: {ex.Message}");
-            }
-            finally
-            {
-                if (bufPtr != IntPtr.Zero)
-                {
-                    WindowsAccountPrivilegeHelper.NativeNetApi.NetApiBufferFree(bufPtr);
-                }
+                return (false, Array.Empty<EnumeratedLocalUser>(), $"Exceção ao enumerar contas locais (0x{unchecked((uint)ex.HResult):X8}).");
             }
         }
 

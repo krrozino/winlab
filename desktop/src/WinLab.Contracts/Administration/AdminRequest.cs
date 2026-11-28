@@ -47,10 +47,10 @@ public sealed class AdminRequest
         switch (action)
         {
             case AdminActions.AccountsQuery:
-                Fields(payload, []);
-                return new();
+                Fields(payload, [], ["elevatedRead"]);
+                return new() { ElevatedRead = ReadElevation(payload) };
             case AdminActions.AccountsPreview:
-                return new() { AccountPlan = ParseAccountPlan(payload) };
+                return new() { AccountPlan = ParseAccountPlan(payload, preview: true), ElevatedRead = ReadElevation(payload) };
             case AdminActions.AccountsApply:
             {
                 Fields(payload, ["plan", "revision"], ["password"]);
@@ -88,35 +88,35 @@ public sealed class AdminRequest
         };
     }
 
-    private static AdminAccountPlan ParseAccountPlan(JsonElement plan)
+    private static AdminAccountPlan ParseAccountPlan(JsonElement plan, bool preview = false)
     {
         return Text(plan, "operation") switch
         {
-            "Create" => ParseCreate(plan),
-            "ProtectRecovery" => ParseRecovery(plan),
-            "SetEnabled" => ParseEnabled(plan),
+            "Create" => ParseCreate(plan, preview),
+            "ProtectRecovery" => ParseRecovery(plan, preview),
+            "SetEnabled" => ParseEnabled(plan, preview),
             _ => throw Invalid()
         };
     }
 
-    private static AdminAccountPlan ParseCreate(JsonElement plan)
+    private static AdminAccountPlan ParseCreate(JsonElement plan, bool preview)
     {
-        Fields(plan, ["operation", "name", "role"]);
+        Fields(plan, ["operation", "name", "role"], preview ? ["elevatedRead"] : null);
         string name = Text(plan, "name");
         string role = Text(plan, "role");
         if (!AdminAccountService.IsValidName(name) || role is not ("Superadmin" or "Student")) throw Invalid();
         return new("Create", name, role);
     }
 
-    private static AdminAccountPlan ParseRecovery(JsonElement plan)
+    private static AdminAccountPlan ParseRecovery(JsonElement plan, bool preview)
     {
-        Fields(plan, ["operation", "sid"]);
+        Fields(plan, ["operation", "sid"], preview ? ["elevatedRead"] : null);
         return new("ProtectRecovery", Sid: ParseSid(Text(plan, "sid")));
     }
 
-    private static AdminAccountPlan ParseEnabled(JsonElement plan)
+    private static AdminAccountPlan ParseEnabled(JsonElement plan, bool preview)
     {
-        Fields(plan, ["operation", "sid", "enabled"]);
+        Fields(plan, ["operation", "sid", "enabled"], preview ? ["elevatedRead"] : null);
         return new("SetEnabled", Sid: ParseSid(Text(plan, "sid")), Enabled: Flag(plan, "enabled"));
     }
 

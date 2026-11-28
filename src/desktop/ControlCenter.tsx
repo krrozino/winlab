@@ -1,5 +1,14 @@
 "use client";
 
+import {
+  ACCOUNT_PASSWORD_ERROR,
+  ACCOUNT_PASSWORD_MIN,
+  ACCOUNT_PASSWORD_MAX,
+  ADMIN_PASSWORD_RECOMMENDED_MIN,
+  SHORT_ADMIN_PASSWORD_WARNING,
+  hasMatchingAccountCreateCredential
+} from "./account-create-credential";
+
 import { useState } from "react";
 import type { Config, OperatingMode } from "@/lib/types";
 import type { IpcResponse, MachineInventoryDto, PolicyStateSummaryDto, ApplyTransactionResultDto } from "@/desktop/contracts";
@@ -113,8 +122,8 @@ export function ControlCenter({
     if (accountName.trim().length < 1 || accountName.trim().length > 20 || /["/\\[\]:;|=,+*?<>@]/.test(accountName)) {
       return setMessage("Nome inválido: utilize até 20 caracteres, sem pontuação reservada do Windows.", true);
     }
-    if (!accountPassword || accountPassword !== repeatPassword) return setMessage("Digite uma senha e confirme-a corretamente.", true);
-    if (accountPassword.length < 8) return setMessage("Utilize uma senha com pelo menos 8 caracteres.", true);
+    if (!hasMatchingAccountCreateCredential(accountPassword, repeatPassword))
+      return setMessage(`${ACCOUNT_PASSWORD_ERROR} Repita a mesma senha na confirmação.`, true);
     setBusy(true);
     setFeedback(null);
     try {
@@ -129,8 +138,8 @@ export function ControlCenter({
       } else {
         setMessage(response.error || "O Windows não conseguiu criar a conta.", true);
       }
-    } catch (error) {
-      setMessage(error instanceof Error ? error.message : "Falha ao criar conta.", true);
+    } catch {
+      setMessage("Falha ao criar conta. Atualize a leitura antes de tentar novamente.", true);
     } finally {
       setAccountPassword("");
       setRepeatPassword("");
@@ -309,8 +318,11 @@ export function ControlCenter({
               </div>
               <div className="wl-fields">
                 <label>Nome de usuário<input autoComplete="off" value={accountName} maxLength={20} placeholder={accountRole === "admin" ? "AdministradorLab" : "Aluno"} onChange={(event) => setAccountName(event.target.value)} required /></label>
-                <label>Senha<input type="password" autoComplete="new-password" value={accountPassword} onChange={(event) => setAccountPassword(event.target.value)} required /></label>
+                <label>Senha ({ACCOUNT_PASSWORD_MIN} a {ACCOUNT_PASSWORD_MAX} caracteres)<input type="password" autoComplete="new-password" value={accountPassword} onChange={(event) => setAccountPassword(event.target.value)} required /></label>
                 <label>Confirmar senha<input type="password" autoComplete="new-password" value={repeatPassword} onChange={(event) => setRepeatPassword(event.target.value)} required /></label>
+                {accountRole === "admin" && accountPassword.length > 0 && accountPassword.length < ADMIN_PASSWORD_RECOMMENDED_MIN && (
+                  <small role="status">{SHORT_ADMIN_PASSWORD_WARNING}</small>
+                )}
               </div>
               <p className="wl-muted">A senha não entra no arquivo de configuração. Não é possível criar a conta em modo de simulação.</p>
               <button className="wl-button primary" type="submit" disabled={busy || !realConnected}>{busy ? "Criando conta..." : "Criar conta no Windows"}</button>

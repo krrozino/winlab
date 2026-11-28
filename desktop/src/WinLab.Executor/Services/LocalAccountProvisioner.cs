@@ -4,6 +4,7 @@ using System.Runtime.InteropServices;
 using System.Security.Principal;
 using Microsoft.Win32.SafeHandles;
 using WinLab.Contracts.Administration;
+using WinLab.Contracts.Expansion;
 using WinLab.Contracts.RegistryServices;
 using WinLab.Contracts.Transactions;
 
@@ -23,6 +24,8 @@ internal sealed class LocalAccountProvisioner(IRegistryService registry, Windows
 
     public AdminAccountDto CreateDisabled(string name, string password)
     {
+        if (!AccountCredential.IsValidForCreation(password))
+            throw new ArgumentException(AccountCredential.CreateError);
         EnsureAdministrator();
         IntPtr nativeCredential = Marshal.StringToCoTaskMemUni(password);
         try
@@ -36,8 +39,6 @@ internal sealed class LocalAccountProvisioner(IRegistryService registry, Windows
                 Comment = "Conta local provisionada pelo WinLab"
             };
             int result = NetUserAdd(null, 1, ref info, out _);
-            if (result == 2224)
-                throw new InvalidOperationException("Esta conta já existe.");
             CheckResult(result, "criar a conta desabilitada");
         }
         finally
@@ -111,15 +112,18 @@ internal sealed class LocalAccountProvisioner(IRegistryService registry, Windows
     {
         EnsureAdministrator();
         EnsureSameAccount(account);
+        if (!AccountCredential.IsValidForRecovery(password))
+            throw new ArgumentException(AccountCredential.RecoveryError);
         IntPtr nativeCredential = Marshal.StringToCoTaskMemUni(password);
         try
         {
             const int Interactive = 2;
             const int DefaultProvider = 0;
             bool authenticated = LogonUser(account.Name, ".", nativeCredential, Interactive, DefaultProvider, out var token);
+            int error = authenticated ? 0 : Marshal.GetLastWin32Error();
             using (token)
             {
-                if (!authenticated) return false;
+                if (!authenticated) throw new AccountNativeException("validar o logon local", error);
                 using var identity = new WindowsIdentity(token.DangerousGetHandle());
                 return identity.User?.Value == account.Sid;
             }
@@ -167,16 +171,15 @@ internal sealed class LocalAccountProvisioner(IRegistryService registry, Windows
         if (!OperatingSystem.IsWindows())
             throw new InvalidOperationException("Operação disponível somente no Windows.");
         using var identity = WindowsIdentity.GetCurrent();
-        if (identity.User == null || !AdminRequest.IsLocalSid(identity.User.Value)
-            || WindowsAdminAccountStore.ResolveLocalSid(identity.Name[(identity.Name.LastIndexOf('\\') + 1)..]) != identity.User.Value
-            || !new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator))
+        if (!new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator)
+            || !ExecutorInstallTrust.HasLocalAccount(identity))
             throw new InvalidOperationException("É necessária autorização administrativa local do Windows.");
     }
 
     private static void CheckResult(int code, string action)
     {
         if (code != 0)
-            throw new InvalidOperationException($"O Windows recusou a operação de {action} (código {code}).");
+            throw new AccountNativeException(action, code);
     }
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]

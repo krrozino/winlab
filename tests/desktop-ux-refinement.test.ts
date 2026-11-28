@@ -1028,3 +1028,38 @@ test("AccountsSectionView shows ProtectRecovery on Unmanaged Admin, SetEnabled o
     }
   }
 });
+
+test("inconclusive account probe keeps the administrative flow blocked and still reads diagnostics", async () => {
+  const session = new AdminCenterSession();
+  const seen: string[] = [];
+  const result = await session.probeAndLoad(async <T>(action: string) => {
+    seen.push(action);
+    return {
+      id: "probe", replyToId: "probe", success: false,
+      errorCode: action === IPC_CONSTANTS.ACTION_ADMIN_ACCOUNTS_QUERY ? "IPC_TIMEOUT" : "ADMIN_UNAVAILABLE",
+      error: "Consulta sem resposta"
+    };
+  });
+  assert.equal(result.stale, false);
+  if (result.stale) return;
+  assert.equal(result.legacyAccounts, false);
+  assert.equal(result.capabilities.accounts, true);
+  assert.equal(result.accounts, null);
+  assert.equal(result.accountsError, "Consulta sem resposta");
+  assert.ok(seen.includes(IPC_CONSTANTS.ACTION_ADMIN_DIAGNOSTICS_QUERY));
+});
+
+test("switching targets keeps the account inventory and discards old target diagnostics", async () => {
+  const session = new AdminCenterSession();
+  const pending = session.probeAndLoad(async <T>(action: string) => ({
+    id: "probe", replyToId: "probe", success: true,
+    data: (action === IPC_CONSTANTS.ACTION_ADMIN_ACCOUNTS_QUERY ? makeAdminAccountsFixture() : {}) as T
+  }), { targetUserSid: CANONICAL_STUDENT_SID });
+
+  session.invalidateTarget(null);
+  const result = await pending;
+  assert.equal(result.stale, false);
+  if (result.stale) return;
+  assert.equal(result.targetStale, true);
+  assert.ok(result.accounts);
+});
