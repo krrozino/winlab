@@ -5,12 +5,14 @@ import {
   IPC_CONSTANTS,
   ALLOWED_IPC_ACTIONS,
   MachineInventoryDto,
-  DesktopIpcTransport
+  DesktopIpcTransport,
+  IpcResponse
 } from "../src/desktop/contracts";
 import { MockDesktopAgent } from "../src/desktop/mock-agent";
 import { getPreset, presets } from "../src/lib/presets";
 import { validateAccountsSafety, getConfigErrors } from "../src/lib/validation";
-import { FirstRunWizard, evaluateBaselineCommitEligibility } from "../src/desktop/FirstRunWizard";
+import { FirstRunWizard, evaluateBaselineCommitEligibility, requestWizardPreflight } from "../src/desktop/FirstRunWizard";
+import type { PreflightSnapshotWithMessage } from "../src/desktop/machine-data-session";
 import React from "react";
 import ReactDOMServer from "react-dom/server";
 import type { Config } from "../src/lib/types";
@@ -519,3 +521,44 @@ test("FirstRunWizard Step 4: Preflight BLOCK condition strictly disables control
   assert.equal(baselineCreated, false, "ACTION_CREATE_BASELINE must NEVER be executed when preflight status is BLOCK");
 });
 
+
+test("FirstRunWizard preflight ignores a late PASS when the new visit reports BLOCK", async () => {
+  type PreflightReply = IpcResponse<PreflightSnapshotWithMessage>;
+  const firstVisit = Promise.withResolvers<PreflightReply>();
+  const secondVisit = Promise.withResolvers<PreflightReply>();
+  const updates: (string | null)[] = [];
+  const record = (data: PreflightSnapshotWithMessage | null) => updates.push(data?.status ?? null);
+  const reply = (status: string): PreflightReply => ({
+    id: "fixture-response",
+    replyToId: "fixture-request",
+    success: true,
+    data: {
+      computerName: "FICTICIO",
+      status,
+      readinessScore: 50,
+      summary: { pass: 0, warn: 0, block: 0 },
+      readinessMessage: status
+    }
+  });
+
+  const leaveFirstVisit = requestWizardPreflight(() => firstVisit.promise, record);
+  leaveFirstVisit();
+  const leaveSecondVisit = requestWizardPreflight(() => secondVisit.promise, record);
+
+  secondVisit.resolve(reply("BLOCK"));
+  await secondVisit.promise;
+  firstVisit.resolve(reply("PASS"));
+  await firstVisit.promise;
+
+  assert.deepEqual(updates, ["BLOCK"]);
+  assert.equal(evaluateBaselineCommitEligibility(true, updates.at(-1)).canCommit, false);
+  leaveSecondVisit();
+});
+
+test("FirstRunWizard baseline requires a current PASS or WARN and explicit confirmation", () => {
+  assert.equal(evaluateBaselineCommitEligibility(true).canCommit, false);
+  assert.equal(evaluateBaselineCommitEligibility(true, "UNAVAILABLE").canCommit, false);
+  assert.equal(evaluateBaselineCommitEligibility(false, "PASS").canCommit, false);
+  assert.equal(evaluateBaselineCommitEligibility(true, "PASS").canCommit, true);
+  assert.equal(evaluateBaselineCommitEligibility(true, "WARN").canCommit, true);
+});

@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useCallback } from "react";
 import { Config, FirstRunState, OperatingMode, PresetId } from "@/lib/types";
 import { presets, getPreset } from "@/lib/presets";
 import {
@@ -12,6 +12,32 @@ import {
   MachineInventoryDto
 } from "./contracts";
 import { validateAccountsSafety } from "@/lib/validation";
+import type { PreflightSnapshotWithMessage } from "./machine-data-session";
+
+export function requestWizardPreflight(
+  read: () => Promise<IpcResponse<PreflightSnapshotWithMessage>>,
+  onResult: (data: PreflightSnapshotWithMessage | null, error: string | null) => void
+): () => void {
+  let active = true;
+
+  void read().then(
+    (response) => {
+      if (!active) return;
+      if (response.success && response.data) {
+        onResult(response.data, null);
+      } else {
+        onResult(null, response.error || "Falha ao consultar verifica??es de diagn?stico pr?-voo.");
+      }
+    },
+    (error: Error) => {
+      if (active) onResult(null, error.message);
+    }
+  );
+
+  return () => {
+    active = false;
+  };
+}
 
 export function evaluateBaselineCommitEligibility(
   isConfirmed: boolean,
@@ -22,6 +48,12 @@ export function evaluateBaselineCommitEligibility(
     return {
       canCommit: false,
       reason: "Preflight status is BLOCK. System changes are strictly prohibited."
+    };
+  }
+  if (preflightStatus !== "PASS" && preflightStatus !== "WARN") {
+    return {
+      canCommit: false,
+      reason: "A current preflight result is required."
     };
   }
   if (!isConfirmed) {
@@ -44,13 +76,7 @@ export interface FirstRunWizardProps {
   isWebView2Available: boolean;
   initialMode?: OperatingMode;
   initialStep?: 1 | 2 | 3 | 4;
-  initialPreflightData?: {
-    computerName: string;
-    status: string;
-    readinessScore: number;
-    summary: { pass: number; warn: number; block: number };
-    readinessMessage: string;
-  } | null;
+  initialPreflightData?: PreflightSnapshotWithMessage | null;
   initialConfirmed?: boolean;
   onComplete: (result: {
     mode: OperatingMode;
@@ -87,21 +113,20 @@ export function FirstRunWizard({
   const [selectedConfig, setSelectedConfig] = useState<Config>(() => getPreset("microlins_intermediario"));
 
   // Step 4 State
-  const [preflightData, setPreflightData] = useState<{
-    computerName: string;
-    status: string;
-    readinessScore: number;
-    summary: { pass: number; warn: number; block: number };
-    readinessMessage: string;
-  } | null>(initialPreflightData);
+  const [preflight, setPreflight] = useState(
+    initialPreflightData ? { transport, snapshot: initialPreflightData } : null
+  );
+  const preflightData = preflight?.transport === transport ? preflight.snapshot : null;
   const [isLoadingPreflight, setIsLoadingPreflight] = useState(false);
   const [preflightError, setPreflightError] = useState<string | null>(null);
   const [isConfirmed, setIsConfirmed] = useState(initialConfirmed);
   const [isCreatingBaseline, setIsCreatingBaseline] = useState(false);
   const [baselineResult, setBaselineResult] = useState<string | null>(null);
+  const preflightAllowsBaseline = evaluateBaselineCommitEligibility(true, preflightData?.status).canCommit;
+  const canCommitBaseline = preflightAllowsBaseline && isConfirmed && !isCreatingBaseline;
 
   // Helper IPC dispatch
-  async function sendIpc<T>(action: string, payload?: unknown): Promise<IpcResponse<T>> {
+  const sendIpc = useCallback(async function sendIpc<T>(action: string, payload?: unknown): Promise<IpcResponse<T>> {
     const envelope: IpcEnvelope = {
       id: crypto.randomUUID(),
       version: IPC_CONSTANTS.PROTOCOL_VERSION,
@@ -110,8 +135,8 @@ export function FirstRunWizard({
       action,
       payload
     };
-    return (await transport.handleRequest<T>(envelope)) as IpcResponse<T>;
-  }
+    return transport.handleRequest<T>(envelope);
+  }, [transport]);
 
   // Fetch inventory when transitioning to Step 2
   useEffect(() => {
@@ -141,33 +166,23 @@ export function FirstRunWizard({
     }
   }, [currentStep, mode]);
 
-  // Fetch preflight when transitioning to Step 4
+  // A preflight response belongs to this visit to step 4 and this transport.
   useEffect(() => {
-    if (currentStep === 4 && !preflightData) {
-      setIsLoadingPreflight(true);
-      setPreflightError(null);
-      sendIpc<{
-        computerName: string;
-        status: string;
-        readinessScore: number;
-        summary: { pass: number; warn: number; block: number };
-        readinessMessage: string;
-      }>(IPC_CONSTANTS.ACTION_QUERY_PREFLIGHT)
-        .then((res) => {
-          if (res.success && res.data) {
-            setPreflightData(res.data);
-          } else {
-            setPreflightError(res.error || "Falha ao consultar verificações de diagnóstico pré-voo.");
-          }
-        })
-        .catch((err) => {
-          setPreflightError((err as Error).message);
-        })
-        .finally(() => {
-          setIsLoadingPreflight(false);
-        });
-    }
-  }, [currentStep]);
+    if (currentStep !== 4) return;
+
+    setPreflight(null);
+    setIsConfirmed(false);
+    setIsLoadingPreflight(true);
+    setPreflightError(null);
+    return requestWizardPreflight(
+      () => sendIpc<PreflightSnapshotWithMessage>(IPC_CONSTANTS.ACTION_QUERY_PREFLIGHT),
+      (data, error) => {
+        setPreflight(data ? { transport, snapshot: data } : null);
+        setPreflightError(error);
+        setIsLoadingPreflight(false);
+      }
+    );
+  }, [currentStep, sendIpc, transport]);
 
   // Validation function for Step 2
   function validateStep2(): boolean {
@@ -210,8 +225,7 @@ export function FirstRunWizard({
 
   // Step 4 Commit
   async function handleConfirmAndInitialize() {
-    const eligibility = evaluateBaselineCommitEligibility(isConfirmed, preflightData?.status, isCreatingBaseline);
-    if (!eligibility.canCommit) return;
+    if (!canCommitBaseline) return;
     setIsCreatingBaseline(true);
     setPreflightError(null);
 
@@ -692,7 +706,7 @@ export function FirstRunWizard({
                   type="checkbox"
                   checked={isConfirmed}
                   onChange={(e) => setIsConfirmed(e.target.checked)}
-                  disabled={preflightData?.status === "BLOCK"}
+                  disabled={!preflightAllowsBaseline}
                 />
                 <span>
                   Confirmo que revisei as contas de usuário (Aluno: <strong>{studentUser}</strong>, Admin: <strong>{adminUser}</strong>) e o perfil pedagógico (<strong>{selectedPresetId}</strong>) para esta estação de trabalho.
@@ -710,7 +724,11 @@ export function FirstRunWizard({
           <div style={{ display: "flex", justifyContent: "space-between", marginTop: 20 }}>
             <button
               type="button"
-              onClick={() => setCurrentStep(3)}
+              onClick={() => {
+                setPreflight(null);
+                setIsConfirmed(false);
+                setCurrentStep(3);
+              }}
               className="secondary"
               style={{ fontSize: 13, padding: "8px 16px" }}
               disabled={isCreatingBaseline}
@@ -720,7 +738,7 @@ export function FirstRunWizard({
             <button
               type="button"
               onClick={handleConfirmAndInitialize}
-              disabled={!evaluateBaselineCommitEligibility(isConfirmed, preflightData?.status, isCreatingBaseline).canCommit}
+              disabled={!canCommitBaseline}
               className="primary"
               style={{
                 fontSize: 14,
@@ -729,8 +747,8 @@ export function FirstRunWizard({
                 borderColor: "var(--success)",
                 color: "#111",
                 fontWeight: 700,
-                cursor: !evaluateBaselineCommitEligibility(isConfirmed, preflightData?.status, isCreatingBaseline).canCommit ? "not-allowed" : "pointer",
-                opacity: !evaluateBaselineCommitEligibility(isConfirmed, preflightData?.status, isCreatingBaseline).canCommit ? 0.6 : 1
+                cursor: canCommitBaseline ? "pointer" : "not-allowed",
+                opacity: canCommitBaseline ? 1 : 0.6
               }}
             >
               {isCreatingBaseline ? "Gravando Baseline..." : "Confirmar e Inicializar Baseline"}
