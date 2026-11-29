@@ -1,12 +1,11 @@
 "use client";
 
-import React, { useState, useEffect, useCallback } from "react";
+import React, { useState, useEffect, useCallback, useRef } from "react";
 import { Config, FirstRunState, OperatingMode, PresetId } from "@/lib/types";
 import { presets, getPreset } from "@/lib/presets";
 import {
-  DesktopIpcTransport,
+  BaselineCreationResultDto,
   IPC_CONSTANTS,
-  IpcEnvelope,
   IpcResponse,
   LocalUserDto,
   MachineInventoryDto
@@ -26,7 +25,7 @@ export function requestWizardPreflight(
       if (response.success && response.data) {
         onResult(response.data, null);
       } else {
-        onResult(null, response.error || "Falha ao consultar verifica??es de diagn?stico pr?-voo.");
+        onResult(null, response.error || "Falha ao consultar verificações de diagnóstico pré-voo.");
       }
     },
     (error: Error) => {
@@ -71,8 +70,25 @@ export function evaluateBaselineCommitEligibility(
   return { canCommit: true };
 }
 
+export interface WizardModeConnection {
+  confirmedMode: OperatingMode | null;
+  confirmMode(mode: OperatingMode): Promise<string | null>;
+  send<T>(mode: OperatingMode, action: string, payload?: unknown): Promise<IpcResponse<T>>;
+}
+
+export function readWizardBaselineResult(response: IpcResponse<BaselineCreationResultDto>) {
+  const result = response.data;
+  if (response.success !== true || result?.success !== true) {
+    return { error: response.error || result?.message || "Falha ao criar a baseline inicial." };
+  }
+  if (typeof result.transactionId !== "string" || !result.transactionId.trim()) {
+    return { error: "O host não retornou o identificador da baseline." };
+  }
+  return { transactionId: result.transactionId };
+}
+
 export interface FirstRunWizardProps {
-  transport: DesktopIpcTransport;
+  connection: WizardModeConnection;
   isWebView2Available: boolean;
   initialMode?: OperatingMode;
   initialStep?: 1 | 2 | 3 | 4;
@@ -87,7 +103,7 @@ export interface FirstRunWizardProps {
 }
 
 export function FirstRunWizard({
-  transport,
+  connection,
   isWebView2Available,
   initialMode = "Demo",
   initialStep = 1,
@@ -98,6 +114,44 @@ export function FirstRunWizard({
 }: FirstRunWizardProps) {
   const [currentStep, setCurrentStep] = useState<1 | 2 | 3 | 4>(initialStep);
   const [mode, setMode] = useState<OperatingMode>(initialMode);
+  const modeReady = connection.confirmedMode === mode;
+  const { send } = connection;
+  const [isConfirmingMode, setIsConfirmingMode] = useState(false);
+  const [modeError, setModeError] = useState<string | null>(null);
+  const mounted = useRef(false);
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+
+  function selectMode(nextMode: OperatingMode) {
+    if (isConfirmingMode || nextMode === mode) return;
+    setMode(nextMode);
+    setModeError(null);
+    setInventory(null);
+  }
+
+  async function handleConfirmMode() {
+    if (isConfirmingMode) return;
+    setIsConfirmingMode(true);
+    setModeError(null);
+    try {
+      const error = await connection.confirmMode(mode);
+      if (!mounted.current) return;
+      if (error) {
+        setModeError(error);
+        return;
+      }
+      setCurrentStep(2);
+    } catch (err) {
+      if (mounted.current) setModeError((err as Error).message);
+    } finally {
+      if (mounted.current) setIsConfirmingMode(false);
+    }
+  }
 
   // Step 2 State
   const [inventory, setInventory] = useState<MachineInventoryDto | null>(null);
@@ -114,75 +168,72 @@ export function FirstRunWizard({
 
   // Step 4 State
   const [preflight, setPreflight] = useState(
-    initialPreflightData ? { transport, snapshot: initialPreflightData } : null
+    initialPreflightData ? { mode: initialMode, send, snapshot: initialPreflightData } : null
   );
-  const preflightData = preflight?.transport === transport ? preflight.snapshot : null;
+  const preflightData = modeReady && preflight?.mode === mode && preflight.send === send
+    ? preflight.snapshot
+    : null;
   const [isLoadingPreflight, setIsLoadingPreflight] = useState(false);
   const [preflightError, setPreflightError] = useState<string | null>(null);
   const [isConfirmed, setIsConfirmed] = useState(initialConfirmed);
   const [isCreatingBaseline, setIsCreatingBaseline] = useState(false);
-  const [baselineResult, setBaselineResult] = useState<string | null>(null);
   const preflightAllowsBaseline = evaluateBaselineCommitEligibility(true, preflightData?.status).canCommit;
   const canCommitBaseline = preflightAllowsBaseline && isConfirmed && !isCreatingBaseline;
 
-  // Helper IPC dispatch
-  const sendIpc = useCallback(async function sendIpc<T>(action: string, payload?: unknown): Promise<IpcResponse<T>> {
-    const envelope: IpcEnvelope = {
-      id: crypto.randomUUID(),
-      version: IPC_CONSTANTS.PROTOCOL_VERSION,
-      timestamp: new Date().toISOString(),
-      type: "query",
-      action,
-      payload
-    };
-    return transport.handleRequest<T>(envelope);
-  }, [transport]);
+  const sendIpc = useCallback(<T,>(action: string, payload?: unknown) =>
+    send<T>(mode, action, payload), [mode, send]);
 
-  // Fetch inventory when transitioning to Step 2
   useEffect(() => {
-    if (currentStep === 2) {
-      setIsLoadingInventory(true);
-      setInventoryError(null);
-      sendIpc<MachineInventoryDto>(IPC_CONSTANTS.ACTION_QUERY_INVENTORY)
-        .then((res) => {
-          if (res.success && res.data) {
-            setInventory(res.data);
-            // Pre-select accounts if found
-            const users = res.data.localUsers || [];
-            const standardUser = users.find((u) => !u.isAdmin && u.name.toLowerCase() === "aluno") || users.find((u) => !u.isAdmin);
-            const admin = users.find((u) => u.isAdmin);
-            if (standardUser) setStudentUser(standardUser.name);
-            if (admin) setAdminUser(admin.name);
-          } else {
-            setInventoryError(res.error || "Não foi possível escanear o inventário da máquina.");
-          }
-        })
-        .catch((err) => {
-          setInventoryError((err as Error).message);
-        })
-        .finally(() => {
-          setIsLoadingInventory(false);
-        });
-    }
-  }, [currentStep, mode]);
+    if (currentStep !== 2 || !modeReady) return;
 
-  // A preflight response belongs to this visit to step 4 and this transport.
+    let active = true;
+    setInventory(null);
+    setIsLoadingInventory(true);
+    setInventoryError(null);
+    sendIpc<MachineInventoryDto>(IPC_CONSTANTS.ACTION_QUERY_INVENTORY)
+      .then((res) => {
+        if (!active) return;
+        if (res.success && res.data) {
+          setInventory(res.data);
+          const users = res.data.localUsers || [];
+          const standardUser = users.find((u) => !u.isAdmin && u.name.toLowerCase() === "aluno") || users.find((u) => !u.isAdmin);
+          const admin = users.find((u) => u.isAdmin);
+          if (standardUser) setStudentUser(standardUser.name);
+          if (admin) setAdminUser(admin.name);
+        } else {
+          setInventoryError(res.error || "Não foi possível escanear o inventário da máquina.");
+        }
+      })
+      .catch((err: Error) => {
+        if (active) setInventoryError(err.message);
+      })
+      .finally(() => {
+        if (active) setIsLoadingInventory(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [currentStep, modeReady, sendIpc]);
+
+  // A preflight response belongs to this visit to step 4 and this mode.
   useEffect(() => {
     if (currentStep !== 4) return;
 
     setPreflight(null);
     setIsConfirmed(false);
-    setIsLoadingPreflight(true);
     setPreflightError(null);
+    if (!modeReady) return;
+
+    setIsLoadingPreflight(true);
     return requestWizardPreflight(
       () => sendIpc<PreflightSnapshotWithMessage>(IPC_CONSTANTS.ACTION_QUERY_PREFLIGHT),
       (data, error) => {
-        setPreflight(data ? { transport, snapshot: data } : null);
+        setPreflight(data ? { mode, send, snapshot: data } : null);
         setPreflightError(error);
         setIsLoadingPreflight(false);
       }
     );
-  }, [currentStep, sendIpc, transport]);
+  }, [currentStep, mode, modeReady, send, sendIpc]);
 
   // Validation function for Step 2
   function validateStep2(): boolean {
@@ -230,45 +281,42 @@ export function FirstRunWizard({
     setPreflightError(null);
 
     try {
-      const res = await sendIpc<{
-        transactionId: string;
-        timestamp: string;
-        success: boolean;
-        message: string;
-      }>(IPC_CONSTANTS.ACTION_CREATE_BASELINE, {
+      const res = await sendIpc<BaselineCreationResultDto>(IPC_CONSTANTS.ACTION_CREATE_BASELINE, {
         studentUser,
         adminUser,
         presetId: selectedPresetId
       });
 
-      const txId = res.data?.transactionId || crypto.randomUUID();
+      if (!mounted.current) return;
+      const result = readWizardBaselineResult(res);
+      if (result.error !== undefined) {
+        setPreflightError(result.error);
+        return;
+      }
+
       const firstRunState: FirstRunState = {
         isCompleted: true,
         completedAt: new Date().toISOString(),
         configuredPresetId: selectedPresetId,
         targetStudentUser: studentUser.trim(),
         protectedAdminUser: adminUser.trim(),
-        initialBaselineId: txId
+        initialBaselineId: result.transactionId
       };
 
-      setBaselineResult(res.data?.message || "Baseline inicial criado com sucesso!");
-
-      setTimeout(() => {
-        onComplete({
-          mode,
-          config: {
-            ...selectedConfig,
-            studentUser: studentUser.trim(),
-            adminUser: adminUser.trim(),
-            createAccounts: createAccountIfMissing
-          },
-          firstRunState
-        });
-      }, 500);
+      onComplete({
+        mode,
+        config: {
+          ...selectedConfig,
+          studentUser: studentUser.trim(),
+          adminUser: adminUser.trim(),
+          createAccounts: createAccountIfMissing
+        },
+        firstRunState
+      });
     } catch (err) {
-      setPreflightError((err as Error).message);
+      if (mounted.current) setPreflightError((err as Error).message);
     } finally {
-      setIsCreatingBaseline(false);
+      if (mounted.current) setIsCreatingBaseline(false);
     }
   }
 
@@ -317,6 +365,7 @@ export function FirstRunWizard({
           <button
             type="button"
             onClick={onCancel}
+            disabled={isCreatingBaseline}
             className="secondary"
             style={{ fontSize: 12, padding: "4px 10px" }}
           >
@@ -351,7 +400,7 @@ export function FirstRunWizard({
           <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(280px, 1fr))", gap: 16, marginBottom: 24 }}>
             {/* Tile A: Modo Demonstração */}
             <div
-              onClick={() => setMode("Demo")}
+              onClick={() => selectMode("Demo")}
               style={{
                 border: mode === "Demo" ? "2px solid var(--accent)" : "1px solid var(--border)",
                 background: mode === "Demo" ? "rgba(255, 122, 24, 0.08)" : "transparent",
@@ -385,7 +434,7 @@ export function FirstRunWizard({
             {/* Tile B: Computador Físico Real */}
             <div
               onClick={() => {
-                if (isWebView2Available) setMode("Real");
+                if (isWebView2Available) selectMode("Real");
               }}
               style={{
                 border: mode === "Real" ? "2px solid var(--success)" : "1px solid var(--border)",
@@ -423,21 +472,32 @@ export function FirstRunWizard({
             </div>
           </div>
 
+          {modeError && <p role="alert">{modeError}</p>}
           <div style={{ display: "flex", justifyContent: "flex-end" }}>
             <button
               type="button"
-              onClick={() => setCurrentStep(2)}
+              onClick={handleConfirmMode}
+              disabled={isConfirmingMode}
               className="primary"
               style={{ fontSize: 14, padding: "8px 20px" }}
             >
-              Avançar para Descoberta de Contas →
+              {isConfirmingMode ? "Confirmando modo..." : "Avançar para Descoberta de Contas →"}
             </button>
           </div>
         </div>
       )}
 
+      {currentStep !== 1 && !modeReady && (
+        <div>
+          <p role="alert">O modo selecionado não está confirmado.</p>
+          <button type="button" className="secondary" onClick={() => setCurrentStep(1)}>
+            Voltar à seleção de modo
+          </button>
+        </div>
+      )}
+
       {/* STEP 2: Descoberta de Contas e Sistema */}
-      {currentStep === 2 && (
+      {currentStep === 2 && modeReady && (
         <div>
           {isLoadingInventory ? (
             <div style={{ padding: 24, textAlign: "center", color: "var(--muted)", fontSize: 14 }}>
@@ -579,7 +639,7 @@ export function FirstRunWizard({
       )}
 
       {/* STEP 3: Seleção de Perfil Pedagógico */}
-      {currentStep === 3 && (
+      {currentStep === 3 && modeReady && (
         <div>
           <p style={{ fontSize: 13, color: "var(--muted)", marginBottom: 16 }}>
             Selecione o perfil pedagógico Microlins alinhado à grade de cursos ministrada nesta estação:
@@ -640,7 +700,7 @@ export function FirstRunWizard({
       )}
 
       {/* STEP 4: Verificação Pré-voo e Baseline Inicial */}
-      {currentStep === 4 && (
+      {currentStep === 4 && modeReady && (
         <div>
           {isLoadingPreflight ? (
             <div style={{ padding: 24, textAlign: "center", color: "var(--muted)", fontSize: 14 }}>
@@ -685,7 +745,7 @@ export function FirstRunWizard({
               )}
 
               {preflightError && (
-                <div style={{ padding: 12, background: "rgba(231,76,60,0.15)", border: "1px solid #e74c3c", borderRadius: 8, marginBottom: 16 }}>
+                <div role="alert" style={{ padding: 12, background: "rgba(231,76,60,0.15)", border: "1px solid #e74c3c", borderRadius: 8, marginBottom: 16 }}>
                   <span style={{ color: "#e74c3c", fontSize: 13 }}>{preflightError}</span>
                 </div>
               )}
@@ -712,12 +772,6 @@ export function FirstRunWizard({
                   Confirmo que revisei as contas de usuário (Aluno: <strong>{studentUser}</strong>, Admin: <strong>{adminUser}</strong>) e o perfil pedagógico (<strong>{selectedPresetId}</strong>) para esta estação de trabalho.
                 </span>
               </label>
-
-              {baselineResult && (
-                <div style={{ padding: 12, background: "rgba(46,204,113,0.15)", border: "1px solid var(--success)", borderRadius: 8, marginBottom: 16, color: "var(--success)", fontSize: 13 }}>
-                  ✓ {baselineResult}
-                </div>
-              )}
             </div>
           )}
 

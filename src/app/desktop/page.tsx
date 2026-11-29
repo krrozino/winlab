@@ -17,7 +17,7 @@ import { getConfigReview } from "@/lib/review";
 import { Config, OperatingMode, PresetId } from "@/lib/types";
 import { DemoBanner } from "@/desktop/DemoBanner";
 import { DiagnosticReport } from "@/desktop/DiagnosticReport";
-import { FirstRunWizard } from "@/desktop/FirstRunWizard";
+import { FirstRunWizard, type WizardModeConnection } from "@/desktop/FirstRunWizard";
 import { DesktopControlCenter } from "@/desktop/DesktopControlCenter";
 import { ConnectionHandshakeState, MachineDataSession, PreflightSnapshotWithMessage, createProcessingCounter } from "@/desktop/machine-data-session";
 import "@/desktop/control-center.css";
@@ -145,6 +145,19 @@ export default function DesktopPage() {
     await session.switchMode(targetMode);
   }
 
+  const confirmWizardMode = useCallback((targetMode: OperatingMode) =>
+    sessionRef.current?.confirmMode(targetMode) ?? Promise.resolve("A sessão do WinLab ainda não está disponível."), []);
+  const sendWizardIpc = useCallback(async function sendWizardIpc<T>(targetMode: OperatingMode, action: string, payload?: unknown) {
+    const session = sessionRef.current;
+    if (!session) throw new Error("A sessão do WinLab ainda não está disponível.");
+    return session.sendInMode<T>(targetMode, action, payload);
+  }, []);
+  const wizardConnection: WizardModeConnection = {
+    confirmedMode: connectionState === "connected" ? mode : null,
+    confirmMode: confirmWizardMode,
+    send: sendWizardIpc
+  };
+
   // Seleciona um preset
   function selectPreset(id: PresetId) {
     const presetConfig = getPreset(id);
@@ -234,7 +247,8 @@ export default function DesktopPage() {
         scanError={scanError}
         isScanning={isScanning}
         onChangeMode={handleToggleMode}
-        onRefresh={() => sessionRef.current?.switchMode(mode)}
+        onRefresh={() => handleToggleMode(mode)}
+        wizardConnection={wizardConnection}
         onAdvanced={() => setShowAdvanced(true)}
         sendIpc={sendIpcMessage}
       />
@@ -285,14 +299,12 @@ export default function DesktopPage() {
       {/* First-Run Configuration Wizard (Feature 14) */}
       {showWizard && (
         <FirstRunWizard
-          transport={transport}
+          connection={wizardConnection}
           isWebView2Available={isNativeWebView2}
           initialMode={mode}
-          onComplete={({ mode: newMode, config: newConfig }) => {
-            setMode(newMode);
+          onComplete={({ config: newConfig }) => {
             setConfig(newConfig);
             setShowWizard(false);
-            handleToggleMode(newMode);
           }}
           onCancel={() => setShowWizard(false)}
         />

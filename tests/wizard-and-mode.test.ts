@@ -6,12 +6,13 @@ import {
   ALLOWED_IPC_ACTIONS,
   MachineInventoryDto,
   DesktopIpcTransport,
-  IpcResponse
+  IpcResponse,
+  BaselineCreationResultDto
 } from "../src/desktop/contracts";
 import { MockDesktopAgent } from "../src/desktop/mock-agent";
 import { getPreset, presets } from "../src/lib/presets";
 import { validateAccountsSafety, getConfigErrors } from "../src/lib/validation";
-import { FirstRunWizard, evaluateBaselineCommitEligibility, requestWizardPreflight } from "../src/desktop/FirstRunWizard";
+import { FirstRunWizard, evaluateBaselineCommitEligibility, readWizardBaselineResult, requestWizardPreflight, type WizardModeConnection } from "../src/desktop/FirstRunWizard";
 import type { PreflightSnapshotWithMessage } from "../src/desktop/machine-data-session";
 import React from "react";
 import ReactDOMServer from "react-dom/server";
@@ -412,6 +413,12 @@ test("Adversarial Invariant: validateAccountsSafety and getConfigErrors reject t
 
 test("FirstRunWizard Step 4: Preflight BLOCK condition strictly disables controls and rejects baseline creation", async () => {
   const agent = new MockDesktopAgent();
+  const connection: WizardModeConnection = {
+    confirmedMode: "Demo",
+    confirmMode: async () => null,
+    send: async () => { throw new Error("SSR must not send IPC"); }
+  };
+
 
   const blockPreflightData = {
     computerName: "LAB-MICROLINS-01",
@@ -424,7 +431,7 @@ test("FirstRunWizard Step 4: Preflight BLOCK condition strictly disables control
   // 1. SSR HTML rendering check when preflight status is BLOCK
   const blockedHtml = ReactDOMServer.renderToString(
     React.createElement(FirstRunWizard, {
-      transport: agent,
+      connection,
       isWebView2Available: true,
       initialMode: "Demo",
       initialStep: 4,
@@ -466,7 +473,7 @@ test("FirstRunWizard Step 4: Preflight BLOCK condition strictly disables control
 
   const passHtml = ReactDOMServer.renderToString(
     React.createElement(FirstRunWizard, {
-      transport: agent,
+      connection,
       isWebView2Available: true,
       initialMode: "Demo",
       initialStep: 4,
@@ -561,4 +568,22 @@ test("FirstRunWizard baseline requires a current PASS or WARN and explicit confi
   assert.equal(evaluateBaselineCommitEligibility(false, "PASS").canCommit, false);
   assert.equal(evaluateBaselineCommitEligibility(true, "PASS").canCommit, true);
   assert.equal(evaluateBaselineCommitEligibility(true, "WARN").canCommit, true);
+});
+
+test("FirstRunWizard uses only an identifier returned by a confirmed baseline save", () => {
+  const data: BaselineCreationResultDto = {
+    success: true,
+    transactionId: "fixture-baseline-id",
+    timestamp: "2026-11-29T00:00:00Z",
+    registryBaselinePath: "fixture-registry",
+    appLockerBaselinePath: "fixture-applocker",
+    message: "Fixture"
+  };
+  const response = { id: "response", replyToId: "request", success: true, data };
+  assert.deepEqual(readWizardBaselineResult({ ...response, success: false, error: "Recusado" }), { error: "Recusado" });
+  assert.deepEqual(readWizardBaselineResult({ ...response, data: { ...data, success: false, message: "Recusa do executor" } }), { error: "Recusa do executor" });
+  assert.deepEqual(readWizardBaselineResult({ ...response, data: { ...data, transactionId: " " } }), {
+    error: "O host não retornou o identificador da baseline."
+  });
+  assert.deepEqual(readWizardBaselineResult(response), { transactionId: "fixture-baseline-id" });
 });

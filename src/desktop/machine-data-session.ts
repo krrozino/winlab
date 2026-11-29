@@ -25,11 +25,13 @@ export interface MachineDataSessionCallbacks {
 
 export type IpcSender = <T>(action: string, payload?: unknown) => Promise<IpcResponse<T>>;
 
+const MODE_UNCONFIRMED = "O modo selecionado não está confirmado. Confirme o modo e tente novamente.";
+
 export class MachineDataSession {
   private generation = 0;
   private policyQueryGeneration = 0;
   private disposed = false;
-  private modeConfirmed = true; // The initial DEMO session uses the mock transport.
+  private confirmedMode: OperatingMode | null = "Demo"; // Initial browser session.
   private selectedUserSid: string | null = null;
 
   constructor(private readonly send: IpcSender, private readonly callbacks: MachineDataSessionCallbacks) {}
@@ -63,9 +65,27 @@ export class MachineDataSession {
     }
   }
 
-  async switchMode(targetMode: OperatingMode): Promise<void> {
+  async confirmMode(targetMode: OperatingMode): Promise<string | null> {
+    if (this.disposed) return MODE_UNCONFIRMED;
+    if (this.confirmedMode === targetMode) return null;
+    return this.switchMode(targetMode);
+  }
+
+  async sendInMode<T>(mode: OperatingMode, action: string, payload?: unknown): Promise<IpcResponse<T>> {
+    const generation = this.generation;
+    if (!this.isCurrent(generation) || this.confirmedMode !== mode) {
+      throw new Error(MODE_UNCONFIRMED);
+    }
+    const response = await this.send<T>(action, payload);
+    if (!this.isCurrent(generation) || this.confirmedMode !== mode) {
+      throw new Error(MODE_UNCONFIRMED);
+    }
+    return response;
+  }
+
+  async switchMode(targetMode: OperatingMode): Promise<string | null> {
     const generation = ++this.generation;
-    this.modeConfirmed = false;
+    this.confirmedMode = null;
     this.policyQueryGeneration += 1;
     const callbacks = this.callbacks;
 
@@ -79,23 +99,26 @@ export class MachineDataSession {
 
     try {
       const setRes = await this.send<{ mode?: string }>(IPC_CONSTANTS.ACTION_SET_MODE, { mode: targetMode });
-      if (!this.isCurrent(generation)) return;
+      if (!this.isCurrent(generation)) return MODE_UNCONFIRMED;
 
       if (!setRes.success || typeof setRes.data?.mode !== "string" || setRes.data.mode.toLowerCase() !== targetMode.toLowerCase()) {
+        const error = setRes.error || `Falha ao alternar para o modo ${targetMode === "Real" ? "Computador Real" : "Demonstração"}.`;
         callbacks.onConnectionState("failed");
-        callbacks.onScanError(setRes.error || `Falha ao alternar para o modo ${targetMode === "Real" ? "Computador Real" : "Demonstração"}.`);
-        return;
+        callbacks.onScanError(error);
+        return error;
       }
 
-      this.modeConfirmed = true;
+      this.confirmedMode = targetMode;
       callbacks.onConnectionState("connected");
       await this.queryMachineData(generation);
+      return this.isCurrent(generation) ? null : MODE_UNCONFIRMED;
     } catch (err) {
-      if (this.isCurrent(generation)) {
-        this.modeConfirmed = false;
-        callbacks.onConnectionState("failed");
-        callbacks.onScanError((err as Error).message);
-      }
+      if (!this.isCurrent(generation)) return MODE_UNCONFIRMED;
+      const error = (err as Error).message;
+      this.confirmedMode = null;
+      callbacks.onConnectionState("failed");
+      callbacks.onScanError(error);
+      return error;
     } finally {
       if (this.isCurrent(generation)) {
         callbacks.onScanning(false);
@@ -110,7 +133,7 @@ export class MachineDataSession {
     targetUserSid: string | null,
     options?: { allowElevation?: boolean }
   ): Promise<IpcResponse<PolicyStateSummaryDto> | null> {
-    if (this.disposed || !this.modeConfirmed) return null;
+    if (this.disposed || this.confirmedMode === null) return null;
 
     const generation = this.generation;
     const policyGen = ++this.policyQueryGeneration;

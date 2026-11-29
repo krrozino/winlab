@@ -655,3 +655,46 @@ test("MockDesktopAgent handles mode.set with C# dispatcher parity", async () => 
   assert.equal(unknown.success, true, "mock mirrors the C# dispatcher, which defaults unknown modes to Demo");
   assert.equal(unknown.data?.mode, "Demo");
 });
+
+test("wizard IPC rejects mismatched and unconfirmed modes without dispatching", async () => {
+  const { session, transport } = createHarness();
+  const baseline = IPC_CONSTANTS.ACTION_CREATE_BASELINE;
+  const inventory = IPC_CONSTANTS.ACTION_QUERY_INVENTORY;
+  assert.equal(await session.confirmMode("Demo"), null);
+  await assert.rejects(session.sendInMode("Real", inventory));
+  assert.deepEqual(transport.sent, []);
+
+  const pending = session.confirmMode("Real");
+  await assert.rejects(session.sendInMode("Demo", baseline));
+  await assert.rejects(session.sendInMode("Real", inventory));
+  transport.respond(IPC_CONSTANTS.ACTION_SET_MODE, { success: true, data: { mode: "Demo" } });
+  assert.ok(await pending);
+  await assert.rejects(session.sendInMode("Real", baseline));
+
+  const timeout = session.confirmMode("Real");
+  transport.respond(IPC_CONSTANTS.ACTION_SET_MODE, { success: false, error: "Timeout simulado" });
+  assert.equal(await timeout, "Timeout simulado");
+  await assert.rejects(session.sendInMode("Demo", inventory));
+  assert.deepEqual(transport.sent, [IPC_CONSTANTS.ACTION_SET_MODE, IPC_CONSTANTS.ACTION_SET_MODE]);
+});
+
+test("wizard IPC dispatches only after matching mode acknowledgement and drops a stale response", async () => {
+  const { session, transport } = createHarness();
+  const switching = session.confirmMode("Real");
+  transport.respond(IPC_CONSTANTS.ACTION_SET_MODE, { success: true, data: { mode: "Real" } });
+  await flush();
+  transport.respond(IPC_CONSTANTS.ACTION_QUERY_INVENTORY, { success: true, data: mockInventory(false) });
+  await flush();
+  transport.respond(IPC_CONSTANTS.ACTION_QUERY_POLICY_STATE, { success: true, data: policySummary });
+  await flush();
+  transport.respond(IPC_CONSTANTS.ACTION_QUERY_PREFLIGHT, { success: true, data: preflight });
+  assert.equal(await switching, null);
+
+  const wizardRead = session.sendInMode("Real", IPC_CONSTANTS.ACTION_QUERY_PREFLIGHT);
+  const rejectingRead = assert.rejects(wizardRead);
+  const leaving = session.confirmMode("Demo");
+  transport.respond(IPC_CONSTANTS.ACTION_QUERY_PREFLIGHT, { success: true, data: preflight });
+  await rejectingRead;
+  transport.respond(IPC_CONSTANTS.ACTION_SET_MODE, { success: false, error: "Falha simulada" });
+  assert.equal(await leaving, "Falha simulada");
+});
