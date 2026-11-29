@@ -29,6 +29,7 @@ export class MachineDataSession {
   private generation = 0;
   private policyQueryGeneration = 0;
   private disposed = false;
+  private modeConfirmed = true; // The initial DEMO session uses the mock transport.
   private selectedUserSid: string | null = null;
 
   constructor(private readonly send: IpcSender, private readonly callbacks: MachineDataSessionCallbacks) {}
@@ -64,6 +65,7 @@ export class MachineDataSession {
 
   async switchMode(targetMode: OperatingMode): Promise<void> {
     const generation = ++this.generation;
+    this.modeConfirmed = false;
     this.policyQueryGeneration += 1;
     const callbacks = this.callbacks;
 
@@ -85,10 +87,12 @@ export class MachineDataSession {
         return;
       }
 
+      this.modeConfirmed = true;
       callbacks.onConnectionState("connected");
       await this.queryMachineData(generation);
     } catch (err) {
       if (this.isCurrent(generation)) {
+        this.modeConfirmed = false;
         callbacks.onConnectionState("failed");
         callbacks.onScanError((err as Error).message);
       }
@@ -106,6 +110,8 @@ export class MachineDataSession {
     targetUserSid: string | null,
     options?: { allowElevation?: boolean }
   ): Promise<IpcResponse<PolicyStateSummaryDto> | null> {
+    if (this.disposed || !this.modeConfirmed) return null;
+
     const generation = this.generation;
     const policyGen = ++this.policyQueryGeneration;
     this.selectedUserSid = targetUserSid;

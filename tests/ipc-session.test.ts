@@ -224,6 +224,33 @@ test("responses resolved after a newer toggle started are dropped mid-generation
   assert.equal(state.isScanning, false);
 });
 
+test("late preflight from the initial DEMO cannot repopulate state after a rapid toggle fails", async () => {
+  const { state, transport, session } = createHarness();
+  const initial = session.loadInitial();
+  transport.respond(IPC_CONSTANTS.ACTION_QUERY_INVENTORY, { success: true, data: mockInventory(true) });
+  await flush();
+  transport.respond(IPC_CONSTANTS.ACTION_QUERY_POLICY_STATE, { success: true, data: policySummary });
+  await flush();
+
+  const toReal = session.switchMode("Real");
+  const toDemo = session.switchMode("Demo");
+  const toRealAgain = session.switchMode("Real");
+  transport.respond(IPC_CONSTANTS.ACTION_SET_MODE, { success: true, data: { mode: "Real" } });
+  transport.respond(IPC_CONSTANTS.ACTION_SET_MODE, { success: true, data: { mode: "Demo" } });
+  transport.respond(IPC_CONSTANTS.ACTION_SET_MODE, { success: false, error: "Tempo limite simulado." });
+  await Promise.all([toReal, toDemo, toRealAgain]);
+
+  transport.respond(IPC_CONSTANTS.ACTION_QUERY_PREFLIGHT, { success: true, data: preflight });
+  await initial;
+  assert.equal(state.connectionState, "failed");
+  assert.equal(state.scanError, "Tempo limite simulado.");
+  assert.equal(state.inventory, null);
+  assert.equal(state.policySummary, null);
+  assert.equal(state.preflight, null);
+  assert.equal(state.isScanning, false);
+  assert.deepEqual(transport.pendingActions(), []);
+});
+
 test("mode.set failure is fail-closed: error state, no machine queries, no fake success", async () => {
   const { state, transport, session } = createHarness();
   const switching = session.switchMode("Real");
@@ -238,6 +265,53 @@ test("mode.set failure is fail-closed: error state, no machine queries, no fake 
   assert.equal(state.policySummary, null);
   assert.equal(state.preflight, null);
   assert.equal(state.isScanning, false);
+});
+
+test("user policy queries wait for mode confirmation and stay blocked on mode.set failure", async () => {
+  const { state, transport, session } = createHarness();
+  const previousSid = "S-1-5-21-1-1001";
+  const nextSid = "S-1-5-21-1-1002";
+  const staleQuery = session.queryPoliciesForUser(previousSid);
+
+  const toReal = session.switchMode("Real");
+  const toDemo = session.switchMode("Demo");
+  const duringSwitch = session.queryPoliciesForUser(nextSid);
+  assert.deepEqual(transport.sent, [
+    IPC_CONSTANTS.ACTION_QUERY_POLICY_STATES,
+    IPC_CONSTANTS.ACTION_SET_MODE,
+    IPC_CONSTANTS.ACTION_SET_MODE
+  ]);
+  assert.equal(await duringSwitch, null);
+
+  transport.respond(IPC_CONSTANTS.ACTION_SET_MODE, { success: true, data: { mode: "Real" } });
+  await toReal;
+  assert.equal(state.connectionState, "connecting");
+  transport.respond(IPC_CONSTANTS.ACTION_SET_MODE, { success: false, error: "Falha simulada de modo." });
+  await toDemo;
+  transport.respond(IPC_CONSTANTS.ACTION_QUERY_POLICY_STATES, { success: true, data: policySummary });
+  assert.equal(await staleQuery, null);
+  assert.equal(state.connectionState, "failed");
+  assert.equal(state.scanError, "Falha simulada de modo.");
+  assert.equal(state.policySummary, null);
+  assert.equal(await session.queryPoliciesForUser(nextSid), null);
+  assert.deepEqual(transport.pendingActions(), []);
+
+  const retry = session.switchMode("Demo");
+  transport.respond(IPC_CONSTANTS.ACTION_SET_MODE, { success: true, data: { mode: "Demo" } });
+  await flush();
+  const currentQuery = session.queryPoliciesForUser(nextSid);
+  transport.respond(IPC_CONSTANTS.ACTION_QUERY_POLICY_STATES, { success: true, data: policySummary });
+  assert.equal((await currentQuery)?.data, policySummary);
+
+  transport.respond(IPC_CONSTANTS.ACTION_QUERY_INVENTORY, { success: true, data: mockInventory(true) });
+  await flush();
+  transport.respond(IPC_CONSTANTS.ACTION_QUERY_POLICY_STATE, { success: true, data: policySummary });
+  await flush();
+  transport.respond(IPC_CONSTANTS.ACTION_QUERY_PREFLIGHT, { success: true, data: preflight });
+  await retry;
+  assert.equal(state.connectionState, "connected");
+  assert.equal(state.inventory?.isMock, true);
+  assert.equal(state.scanError, null);
 });
 
 test("mode.set success with a mismatched active mode is rejected", async () => {
