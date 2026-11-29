@@ -843,30 +843,53 @@ export function DesktopControlCenter({
         validation.request
       );
 
+      const committed = response.success && response.data?.success ? response.data : null;
+      if (committed) {
+        setPendingPolicies({});
+        setTransactionHistory((prev) => [
+          {
+            transactionId: committed.transactionId,
+            appliedAt: new Date().toISOString(),
+            targetUserName: validation.request?.targetUserName,
+            targetUserSid: validation.request?.targetUserSid,
+            appliedCount: committed.appliedCount,
+            status: "Committed"
+          },
+          ...prev.slice(0, 14)
+        ]);
+      }
+
       let refreshedItems: PolicyItemDto[] | null = null;
       if (onSelectUser) {
-        const selectRes = (await onSelectUser(selectedUserSid ?? null)) as
-          | IpcResponse<PolicyStateSummaryDto>
-          | undefined;
-        if (selectRes && selectRes.success && selectRes.data?.items) {
-          refreshedItems = selectRes.data.items;
-          setDisplayPolicies(selectRes.data.items);
+        try {
+          const selectRes = (await onSelectUser(selectedUserSid ?? null)) as
+            | IpcResponse<PolicyStateSummaryDto>
+            | undefined;
+          if (selectRes?.success && selectRes.data?.items) {
+            refreshedItems = selectRes.data.items;
+          }
+        } catch {
+          // Try the direct policy query if the session refresh failed.
         }
       }
 
       if (!refreshedItems) {
-        const refreshed = await sendIpc<PolicyStateSummaryDto>(
-          IPC_CONSTANTS.ACTION_QUERY_POLICY_STATES,
-          selectedUserSid ? { targetUserSid: selectedUserSid } : undefined
-        );
-        if (refreshed.success && refreshed.data?.items) {
-          refreshedItems = refreshed.data.items;
-          setDisplayPolicies(refreshed.data.items);
-        }
-        if (!onSelectUser) {
-          await onRefresh();
+        try {
+          const refreshed = await sendIpc<PolicyStateSummaryDto>(
+            IPC_CONSTANTS.ACTION_QUERY_POLICY_STATES,
+            selectedUserSid ? { targetUserSid: selectedUserSid } : undefined
+          );
+          if (refreshed.success && refreshed.data?.items) {
+            refreshedItems = refreshed.data.items;
+          }
+          if (!onSelectUser) {
+            await onRefresh();
+          }
+        } catch {
+          // The readback can be inconclusive even after the executor committed.
         }
       }
+      if (refreshedItems) setDisplayPolicies(refreshedItems);
 
       const outcomes = derivePostApplyOutcomes({
         requestedItems: validation.request.policies,
@@ -879,21 +902,7 @@ export function DesktopControlCenter({
       const hasFailedOutcome = outcomeValues.some((o) => o.phase === "failed");
       const hasInconclusiveOutcome = outcomeValues.some((o) => o.phase === "inconclusive");
 
-      if (response.success && response.data?.success) {
-        const txData = response.data;
-        setPendingPolicies({});
-        setTransactionHistory((prev) => [
-          {
-            transactionId: txData.transactionId,
-            appliedAt: new Date().toISOString(),
-            targetUserName: validation.request?.targetUserName,
-            targetUserSid: validation.request?.targetUserSid,
-            appliedCount: txData.appliedCount,
-            status: "Committed"
-          },
-          ...prev.slice(0, 14)
-        ]);
-
+      if (committed) {
         const followUp: string[] = [];
         if (validation.requiresRestart) followUp.push("reinicie o computador");
         if (validation.requiresLogoff) followUp.push("encerre e inicie novamente a sessão da conta comum");
@@ -902,12 +911,13 @@ export function DesktopControlCenter({
         const followUpNote =
           followUp.length > 0 ? ` Para concluir o efeito em sessão ativa, ${followUp.join(" e ")}.` : "";
 
-        const summaryMsg = hasInconclusiveOutcome
-          ? `${txData.appliedCount} política(s) processada(s), porém com item(ns) inconclusivo(s) na releitura.${followUpNote}`
-          : `Confirmada: ${txData.appliedCount} política(s) aplicada(s) e verificada(s)${mode === "Demo" ? " em modo de demonstração" : " no Windows"}.${followUpNote}`;
+        const summaryMsg =
+          hasFailedOutcome || hasInconclusiveOutcome
+            ? `${committed.appliedCount} política(s) gravada(s). ${hasFailedOutcome ? "A releitura falhou para um ou mais itens." : "A releitura foi inconclusiva."} A reversão está disponível no histórico desta sessão.${followUpNote}`
+            : `Confirmada: ${committed.appliedCount} política(s) aplicada(s) e verificada(s)${mode === "Demo" ? " em modo de demonstração" : " no Windows"}.${followUpNote}`;
 
         setFeedback({
-          tone: hasInconclusiveOutcome || followUp.length > 0 ? "warning" : "success",
+          tone: hasFailedOutcome ? "error" : hasInconclusiveOutcome || followUp.length > 0 ? "warning" : "success",
           message: summaryMsg
         });
 
