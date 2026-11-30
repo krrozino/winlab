@@ -132,6 +132,9 @@ export function FirstRunWizard({
     setMode(nextMode);
     setModeError(null);
     setInventory(null);
+    setStudentUser("");
+    setAdminUser("");
+    setAccountValidationError(null);
   }
 
   async function handleConfirmMode() {
@@ -157,8 +160,8 @@ export function FirstRunWizard({
   const [inventory, setInventory] = useState<MachineInventoryDto | null>(null);
   const [isLoadingInventory, setIsLoadingInventory] = useState(false);
   const [inventoryError, setInventoryError] = useState<string | null>(null);
-  const [studentUser, setStudentUser] = useState<string>("Aluno");
-  const [adminUser, setAdminUser] = useState<string>("MicrolinsAdmin");
+  const [studentUser, setStudentUser] = useState("");
+  const [adminUser, setAdminUser] = useState("");
   const [createAccountIfMissing, setCreateAccountIfMissing] = useState(true);
   const [accountValidationError, setAccountValidationError] = useState<string | null>(null);
 
