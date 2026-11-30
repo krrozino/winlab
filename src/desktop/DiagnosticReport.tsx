@@ -1,10 +1,10 @@
 "use client";
 
 import React, { useMemo, useState } from "react";
+import { downloadBlob } from "@/lib/web-download";
 import { MachineInventoryDto, PolicyStateSummaryDto } from "./contracts";
 import {
   buildDiagnosticReport,
-  canExportDiagnosticReport,
   diagnosticReportFileName,
   PreflightSnapshot,
   serializeDiagnosticReport
@@ -73,7 +73,7 @@ export function DiagnosticReport({
   isScanning = false,
   scanError = null
 }: DiagnosticReportProps) {
-  const [feedback, setFeedback] = useState<{ tone: "success" | "danger"; message: string } | null>(null);
+  const [feedback, setFeedback] = useState<{ tone: "neutral" | "danger"; message: string } | null>(null);
 
   const { report, isComplete } = useMemo(
     () => buildDiagnosticReport({ mode, generatedAt: new Date().toISOString(), inventory, policySummary, preflight: preflightData }),
@@ -84,24 +84,16 @@ export function DiagnosticReport({
   const canExport = isComplete && !hasOriginConflict && !isScanning && !scanError;
 
   function handleExport() {
-    if (!report || !canExportDiagnosticReport(report)) {
+    if (!canExport) {
       setFeedback({ tone: "danger", message: "Exportação indisponível: dados insuficientes ou consulta em andamento." });
       return;
     }
     try {
-      const json = serializeDiagnosticReport(report);
-      const blob = new Blob([json], { type: "application/json" });
-      const url = URL.createObjectURL(blob);
-      const anchor = document.createElement("a");
-      anchor.href = url;
-      anchor.download = diagnosticReportFileName(report);
-      document.body.appendChild(anchor);
-      anchor.click();
-      anchor.remove();
-      URL.revokeObjectURL(url);
-      setFeedback({ tone: "success", message: `Relatório exportado: ${diagnosticReportFileName(report)}` });
-    } catch (err) {
-      setFeedback({ tone: "danger", message: `Falha ao exportar o relatório: ${(err as Error).message}` });
+      const fileName = diagnosticReportFileName(report);
+      downloadBlob(fileName, new Blob([serializeDiagnosticReport(report)], { type: "application/json" }));
+      setFeedback({ tone: "neutral", message: `Download solicitado: ${fileName}. Confira os downloads do navegador.` });
+    } catch {
+      setFeedback({ tone: "danger", message: "Não foi possível solicitar o download do relatório." });
     }
   }
 
@@ -309,7 +301,7 @@ export function DiagnosticReport({
           </small>
         ) : null}
         <span role="status" aria-live="polite" style={{ fontSize: 12 }}>
-          {feedback ? <strong style={{ color: feedback.tone === "success" ? "var(--success)" : "var(--danger)" }}>{feedback.message}</strong> : null}
+          {feedback ? <strong style={{ color: feedback.tone === "neutral" ? "var(--muted)" : "var(--danger)" }}>{feedback.message}</strong> : null}
         </span>
       </div>
     </div>
