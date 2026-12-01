@@ -5,15 +5,21 @@ using System.Linq;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using WinLab.Contracts;
 using WinLab.Contracts.Expansion;
 using WinLab.Contracts.RegistryServices;
-using WinLab.Contracts.Scanning;
 using Xunit;
 
 namespace WinLab.Tests;
 
 public class PolicyExpansionTests
 {
+    private sealed class UnusedScanner : IWindowsScanner
+    {
+        public Task<MachineInventoryDto> ScanInventoryAsync(CancellationToken cancellationToken = default) =>
+            throw new InvalidOperationException("An invalid or read-only expansion request must not start inventory.");
+    }
+
     [Theory]
     [InlineData("""{"target":"chrome","blockExtensions":true,"allowedExtensions":["bad"],"blockedSites":[],"allowedSites":[],"restrictSites":false,"blockProfiles":false}""")]
     [InlineData("""{"target":"edge","blockExtensions":true,"allowedExtensions":[],"blockedSites":["*"],"allowedSites":[],"restrictSites":false,"blockProfiles":false}""")]
@@ -185,7 +191,7 @@ public class PolicyExpansionTests
     public async Task ExpansionIpcRejectsUnconfirmedOrReadOnlyWrites()
     {
         var registry = new InMemoryRegistryService();
-        var endpoint = new ExpansionIpc(registry, new WindowsScanner(), _ => (true, "disponível"), new FakeAppLocker());
+        var endpoint = new ExpansionIpc(registry, new UnusedScanner(), _ => (true, "disponível"), new FakeAppLocker());
         string revision = new('0', 64);
         using var wrongType = JsonDocument.Parse("""
             {"id":"exp-1","type":"query","action":"policy.expansion_rollback","payload":{"target":"edge","revision":"REVISION"}}

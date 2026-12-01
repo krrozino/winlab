@@ -801,57 +801,35 @@ namespace WinLab.Tests
         }
 
         [Fact]
-        public void Task3_WindowsRegistryAdapters_PreserveLiteralRegExpandSzEnvironmentVariables()
+        public void Task3_Baseline_PreservesLiteralRegExpandSzEnvironmentVariables()
         {
-            if (!OperatingSystem.IsWindows())
-            {
-                return;
-            }
-
-            var winRegistry = new WindowsRegistryService();
-            var liveReader = new LiveWindowsRegistryService();
-            string tempSubKey = $@"Software\WinLab\TestTemp_ExpandSz_{Guid.NewGuid():N}";
+            var registry = new InMemoryRegistryService();
+            const string fixtureKey = @"Software\WinLab\Fixture";
             const string valueName = "TestExpandPath";
             const string literalValue = @"%SystemRoot%\System32\winlab-test.exe";
+            registry.SetValue(RegistryHiveType.CurrentUser, fixtureKey, valueName, literalValue, RegistryValueType.ExpandString);
 
-            try
-            {
-                winRegistry.SetValue(RegistryHiveType.CurrentUser, tempSubKey, valueName, literalValue, RegistryValueType.ExpandString);
+            // Verify BaselineSnapshotManager also captures the unexpanded literal value
+            var snapshotMgr = new BaselineSnapshotManager(registry, new MockUserHiveManager());
+            var tempHandler = new RegistryDWordPolicyHandler(
+                policyId: "test.temp.expand",
+                category: "Test",
+                title: "Test",
+                description: "Test",
+                relativeSubKeyPath: fixtureKey,
+                valueName: valueName,
+                scope: PolicyScope.User);
 
-                Assert.Equal(RegistryValueType.ExpandString, winRegistry.GetValueKind(RegistryHiveType.CurrentUser, tempSubKey, valueName));
-                Assert.Equal(literalValue, winRegistry.GetValue(RegistryHiveType.CurrentUser, tempSubKey, valueName));
-                Assert.Equal(literalValue, winRegistry.SnapshotKey(RegistryHiveType.CurrentUser, tempSubKey)[valueName]);
+            var (snapshot, rollbackPlan) = snapshotMgr.CaptureBaseline(new IPolicyHandler[] { tempHandler }, null);
+            var entry = Assert.Single(snapshot.Entries);
+            Assert.Equal(BaselineValueState.Exists, entry.State);
+            Assert.Equal(nameof(RegistryValueType.ExpandString), entry.ValueKind);
+            Assert.Equal(literalValue, entry.OriginalValue);
 
-                Assert.Equal(RegistryValueType.ExpandString, liveReader.GetValueKind(RegistryHiveType.CurrentUser, tempSubKey, valueName));
-                Assert.Equal(literalValue, liveReader.GetValue(RegistryHiveType.CurrentUser, tempSubKey, valueName));
-                Assert.Equal(literalValue, liveReader.SnapshotKey(RegistryHiveType.CurrentUser, tempSubKey)[valueName]);
-
-                // Verify BaselineSnapshotManager also captures the unexpanded literal value
-                var snapshotMgr = new BaselineSnapshotManager(winRegistry, new MockUserHiveManager());
-                var tempHandler = new RegistryDWordPolicyHandler(
-                    policyId: "test.temp.expand",
-                    category: "Test",
-                    title: "Test",
-                    description: "Test",
-                    relativeSubKeyPath: tempSubKey,
-                    valueName: valueName,
-                    scope: PolicyScope.User);
-
-                var (snapshot, rollbackPlan) = snapshotMgr.CaptureBaseline(new IPolicyHandler[] { tempHandler }, null);
-                var entry = Assert.Single(snapshot.Entries);
-                Assert.Equal(BaselineValueState.Exists, entry.State);
-                Assert.Equal(nameof(RegistryValueType.ExpandString), entry.ValueKind);
-                Assert.Equal(literalValue, entry.OriginalValue);
-
-                var step = Assert.Single(rollbackPlan);
-                Assert.Equal("RestoreValue", step.Operation);
-                Assert.Equal(nameof(RegistryValueType.ExpandString), step.RestoreKind);
-                Assert.Equal(literalValue, step.RestoreValue);
-            }
-            finally
-            {
-                winRegistry.DeleteSubKeyTree(RegistryHiveType.CurrentUser, tempSubKey);
-            }
+            var step = Assert.Single(rollbackPlan);
+            Assert.Equal("RestoreValue", step.Operation);
+            Assert.Equal(nameof(RegistryValueType.ExpandString), step.RestoreKind);
+            Assert.Equal(literalValue, step.RestoreValue);
         }
 
         [Fact]

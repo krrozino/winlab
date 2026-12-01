@@ -22,7 +22,7 @@ namespace WinLab.Agent.Mock
         public bool IsRunning { get; private set; } = true;
         public string ExecutionMode => "Unprivileged Mock (In-Memory Development)";
 
-        private readonly PolicyCatalog _catalog = new PolicyCatalog();
+        private readonly PolicyCatalog _catalog = new PolicyCatalog(processChecker: _ => false);
         private readonly InMemoryRegistryService _registry = new InMemoryRegistryService();
         private readonly MockUserHiveManager _hiveManager = new MockUserHiveManager();
         private readonly TransactionEngine _engine;

@@ -32,7 +32,7 @@ namespace WinLab.Tests
         [Fact]
         public void PolicyCatalog_RegistersAll12CanonicalPolicies()
         {
-            var catalog = new PolicyCatalog();
+            var catalog = new PolicyCatalog(processChecker: _ => false);
             var all = catalog.GetAllPolicies();
 
             Assert.Equal(12, all.Count);
@@ -51,7 +51,7 @@ namespace WinLab.Tests
         [Fact]
         public void PolicyCatalog_PersonalizationAndSystemPolicies_HaveUserScopeAndExpectedFlags()
         {
-            var catalog = new PolicyCatalog();
+            var catalog = new PolicyCatalog(processChecker: _ => false);
 
             var wallpaper = catalog.GetPolicy("personalization.wallpaper");
             Assert.NotNull(wallpaper);
@@ -91,7 +91,7 @@ namespace WinLab.Tests
         [Fact]
         public void PolicyCatalog_MachinePolicies_HaveMachineScopeAndExpectedFlags()
         {
-            var catalog = new PolicyCatalog();
+            var catalog = new PolicyCatalog(processChecker: _ => false);
 
             foreach (var browserId in new[]
             {
@@ -120,7 +120,7 @@ namespace WinLab.Tests
         [Fact]
         public void PolicyCatalog_GetCatalogDefinitions_ReturnsConsistentMetadata()
         {
-            var catalog = new PolicyCatalog();
+            var catalog = new PolicyCatalog(processChecker: _ => false);
             var defs = catalog.GetCatalogDefinitions();
 
             Assert.Equal(12, defs.Count);
@@ -137,7 +137,7 @@ namespace WinLab.Tests
         [Fact]
         public void PolicyCatalog_GetPolicy_CaseInsensitiveAndNullForUnknown()
         {
-            var catalog = new PolicyCatalog();
+            var catalog = new PolicyCatalog(processChecker: _ => false);
 
             Assert.NotNull(catalog.GetPolicy("PERSONALIZATION.WALLPAPER"));
             Assert.NotNull(catalog.GetPolicy("Browser.Chrome.Incognito"));
