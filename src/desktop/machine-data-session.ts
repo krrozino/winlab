@@ -1,8 +1,9 @@
 import { IPC_CONSTANTS, IpcResponse, MachineInventoryDto, PolicyStateSummaryDto } from "./contracts";
 import { OperatingMode } from "../lib/types";
 import { getEligibleTargetUsers } from "./policy-state-machine";
+import { hasCurrentRealPolicySummary, hasCurrentRealPreflight, isCurrentRealInventory, type PreflightEvidence } from "./diagnostic-provenance";
 
-export interface PreflightSnapshotWithMessage {
+export interface PreflightSnapshotWithMessage extends PreflightEvidence {
   computerName: string;
   status: string;
   readinessScore: number;
@@ -44,6 +45,7 @@ export class MachineDataSession {
   private disposed = false;
   private confirmedMode: OperatingMode | null = "Demo"; // Initial browser session.
   private selectedUserSid: string | null = null;
+  private inventory: MachineInventoryDto | null = null;
 
   constructor(private readonly send: IpcSender, private readonly callbacks: MachineDataSessionCallbacks) {}
 
@@ -100,6 +102,7 @@ export class MachineDataSession {
     this.policyQueryGeneration += 1;
     const callbacks = this.callbacks;
 
+    this.inventory = null;
     callbacks.onInventory(null);
     callbacks.onPolicySummary(null);
     callbacks.onPreflight(null);
@@ -150,6 +153,8 @@ export class MachineDataSession {
     const policyGen = ++this.policyQueryGeneration;
     this.selectedUserSid = targetUserSid;
     this.callbacks.onSelectedUserSidChange?.(targetUserSid);
+    const real = this.confirmedMode === "Real";
+    if (real) this.callbacks.onPolicySummary(null);
 
     const payload = targetUserSid
       ? {
@@ -170,6 +175,9 @@ export class MachineDataSession {
     }
 
     if (polRes.success && polRes.data) {
+      if (real && !hasCurrentRealPolicySummary(polRes.data, this.inventory, targetUserSid)) {
+        return { ...polRes, success: false, data: undefined, error: "Consulta de políticas sem origem ou leitura atual." };
+      }
       this.callbacks.onPolicySummary(polRes.data);
     }
 
@@ -178,10 +186,16 @@ export class MachineDataSession {
 
   private async queryMachineData(generation: number): Promise<void> {
     const callbacks = this.callbacks;
+    const real = this.confirmedMode === "Real";
 
     const invRes = await this.send<MachineInventoryDto>(IPC_CONSTANTS.ACTION_QUERY_INVENTORY);
     if (!this.isCurrent(generation)) return;
+    if (real && (!invRes.success || !isCurrentRealInventory(invRes.data))) {
+      callbacks.onScanError(invRes.error || "Inventário real simulado, vencido ou sem origem. Atualize a leitura.");
+      return;
+    }
     if (invRes.success && invRes.data) {
+      this.inventory = invRes.data;
       callbacks.onInventory(invRes.data);
       const eligible = getEligibleTargetUsers(invRes.data.localUsers);
       const stillValid =
@@ -195,19 +209,23 @@ export class MachineDataSession {
       callbacks.onScanError(invRes.error || "Falha ao consultar o inventário do computador.");
     }
 
-    const policyPayload = this.selectedUserSid ? { targetUserSid: this.selectedUserSid } : undefined;
+    const policyGen = this.policyQueryGeneration;
+    const targetUserSid = this.selectedUserSid;
+    const policyPayload = targetUserSid ? { targetUserSid } : undefined;
     const polRes = await this.send<PolicyStateSummaryDto>(
       IPC_CONSTANTS.ACTION_QUERY_POLICY_STATE,
       policyPayload
     );
     if (!this.isCurrent(generation)) return;
-    if (polRes.success && polRes.data) {
+    if (this.isCurrentPolicyQuery(generation, policyGen) && polRes.success && polRes.data &&
+      (!real || hasCurrentRealPolicySummary(polRes.data, this.inventory, targetUserSid))) {
       callbacks.onPolicySummary(polRes.data);
     }
 
     const preRes = await this.send<PreflightSnapshotWithMessage>(IPC_CONSTANTS.ACTION_QUERY_PREFLIGHT);
     if (!this.isCurrent(generation)) return;
-    callbacks.onPreflight(readPreflightSnapshot(preRes));
+    const preflight = readPreflightSnapshot(preRes);
+    callbacks.onPreflight(!real || hasCurrentRealPreflight(preflight, this.inventory) ? preflight : null);
   }
 }
 

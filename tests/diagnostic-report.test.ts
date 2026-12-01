@@ -17,12 +17,13 @@ import {
 } from "../src/desktop/diagnostic-report";
 import { readFile } from "node:fs/promises";
 
-const ISO_NOW = "2026-11-11T12:00:00.000Z";
+const ISO_NOW = new Date().toISOString();
+const observedAt = new Date(Date.parse(ISO_NOW) - 1_000).toISOString();
 
 function sensitiveInventory(): MachineInventoryDto {
   return {
     computerName: "LAB-SECRET-01",
-    scannedAt: "2026-11-11T11:00:00.000Z",
+    scannedAt: observedAt,
     windows: {
       caption: "Windows 11 Pro",
       version: "10.0.26100",
@@ -44,11 +45,22 @@ function sensitiveInventory(): MachineInventoryDto {
 }
 
 function validPolicySummary(): PolicyStateSummaryDto {
-  return { totalPolicies: 5, appliedCount: 3, notConfiguredCount: 2, pendingCount: 0, items: [] };
+  return {
+    totalPolicies: 5, appliedCount: 3, notConfiguredCount: 2, pendingCount: 0,
+    items: Array.from({ length: 5 }, (_, index) => ({
+      id: `fixture-${index}`, category: "System", title: "Fixture", description: "Synthetic",
+      scope: "Machine", risk: "Low", currentState: index < 3 ? "Applied" : "NotConfigured",
+      desiredState: "NotConfigured", requiresRestart: false, requiresLogoff: false, reversible: true
+    })),
+    observation: { computerName: "LAB-SECRET-01", targetUserSid: null, observedAt, source: "windows-local-policy-probe" }
+  };
 }
 
-function validPreflight(): PreflightSnapshot {
-  return { status: "PASS", readinessScore: 92, summary: { pass: 8, warn: 2, block: 0 } };
+function validPreflight(overrides?: Partial<PreflightSnapshot>): PreflightSnapshot {
+  return {
+    computerName: "LAB-SECRET-01", isMock: false, observedAt, source: "windows-inventory",
+    status: "PASS", readinessScore: 92, summary: { pass: 8, warn: 2, block: 0 }, ...overrides
+  };
 }
 
 function fullInput(mode: "Demo" | "Real" = "Real"): DiagnosticReportInput {
@@ -106,9 +118,46 @@ test("exported JSON has the correct schema and ISO 8601 timestamp", () => {
     Object.keys(parsed.inventoryMetrics).sort(),
     ["detectedAppsCount", "diskCount", "installedAppsCount", "localUsersAdministrators", "localUsersStandard", "localUsersTotal", "totalCapacityGb", "totalFreeGb"]
   );
-  assert.deepEqual(Object.keys(parsed.policySummary).sort(), ["applied", "notConfigured", "pendingAction", "totalPolicies"]);
-  assert.deepEqual(Object.keys(parsed.preflight).sort(), ["block", "pass", "readinessScore", "status", "warn"]);
+  assert.deepEqual(Object.keys(parsed.policySummary).sort(), ["applied", "groupPolicy", "notConfigured", "observedAt", "pendingAction", "scope", "totalPolicies", "unverified"]);
+  assert.deepEqual(Object.keys(parsed.preflight).sort(), ["block", "observedAt", "pass", "readinessScore", "source", "status", "warn"]);
   assert.match(diagnosticReportFileName(report), /^winlab-diagnostico-(demo|real)-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}/);
+});
+
+test("REAL rejects stale or foreign evidence and keeps GPO unavailable for verified local probes", () => {
+  const input = fullInput();
+  const targetUserSid = "S-1-5-21-999-1001";
+  const policySummary = validPolicySummary();
+  policySummary.observation!.targetUserSid = targetUserSid;
+  policySummary.appliedCount -= 1;
+  policySummary.items[2] = { ...policySummary.items[2], currentState: "NotSupported", effectiveState: "NotSupported" };
+
+  const current = buildDiagnosticReport({ ...input, policySummary, targetUserSid });
+  assert.equal(current.isComplete, true);
+  assert.equal(current.report.policySummary?.unverified, 1);
+  assert.equal(current.report.policySummary?.groupPolicy, "UNAVAILABLE");
+  assert.equal(current.report.policySummary?.scope, "TARGET_USER");
+  const json = serializeDiagnosticReport(current.report);
+  assert.equal(json.includes(targetUserSid), false);
+  assert.equal(json.includes(input.inventory!.computerName), false);
+
+  assert.equal(buildDiagnosticReport({ ...input, policySummary, targetUserSid: "different" }).report.policySummary, null);
+  for (const preflight of [
+    validPreflight({ isMock: true }),
+    validPreflight({ computerName: "OTHER-PC" }),
+    validPreflight({ observedAt: "2020-01-01T00:00:00Z" }),
+    validPreflight({ observedAt: new Date(Date.parse(ISO_NOW) + 60_000).toISOString() }),
+    validPreflight({ observedAt: new Date(Date.parse(observedAt) - 1).toISOString() }),
+    validPreflight({ source: undefined })
+  ]) {
+    const rejected = buildDiagnosticReport({ ...input, preflight, policySummary, targetUserSid });
+    assert.equal(rejected.report.preflight, null);
+    assert.equal(canExportDiagnosticReport(rejected.report), false);
+  }
+  const reopened = buildDiagnosticReport({
+    ...input, policySummary, targetUserSid, generatedAt: new Date(Date.parse(observedAt) + 5 * 60_000).toISOString()
+  });
+  assert.equal(reopened.report.inventoryMetrics, null);
+  assert.equal(canExportDiagnosticReport(reopened.report), false);
 });
 
 test("DEMO and REAL reports are strictly separated by origin", () => {
@@ -148,7 +197,7 @@ test("mock inventory in Real mode is flagged as an origin integrity violation an
 test("direct serialization cannot bypass the origin integrity guard", () => {
   const { report } = buildDiagnosticReport({ ...fullInput(), inventory: { ...sensitiveInventory(), isMock: true } });
 
-  assert.equal(report.system !== null && report.inventoryMetrics !== null && report.policySummary !== null && report.preflight !== null, true, "all sections are present; only the origin marker blocks export");
+  assert.deepEqual([report.system, report.inventoryMetrics, report.policySummary, report.preflight], [null, null, null, null]);
   assert.equal(canExportDiagnosticReport(report), false);
   assert.throws(() => serializeDiagnosticReport(report), /Origem inconsistente/i);
 
@@ -207,7 +256,7 @@ test("readiness score outside 0-100 becomes unavailable", () => {
   for (const [score, expected] of cases) {
     const { report, isComplete } = buildDiagnosticReport({
       ...fullInput(),
-      preflight: { status: "PASS", readinessScore: score, summary: { pass: 8, warn: 2, block: 0 } }
+      preflight: validPreflight({ readinessScore: score })
     });
     assert.equal(report.preflight?.readinessScore, expected, `readiness ${score} must become ${JSON.stringify(expected)}`);
     assert.equal(isComplete, true, "an unavailable readiness must not invalidate the whole preflight section");
@@ -218,7 +267,7 @@ test("readiness score outside 0-100 becomes unavailable", () => {
       mode: "Real",
       inventory: sensitiveInventory(),
       policySummary: validPolicySummary(),
-      preflightData: { status: "PASS", readinessScore: -5, summary: { pass: 8, warn: 2, block: 0 } }
+      preflightData: validPreflight({ readinessScore: -5 })
     })
   );
   assert.match(unavailable, /Indispon\u00edvel/);
@@ -275,14 +324,14 @@ test("missing or incomplete data blocks export and reports missing sections", ()
 });
 
 test("invalid numeric values are rejected or neutralized, never fabricated", () => {
-  const nanScore = buildDiagnosticReport({ ...fullInput(), preflight: { status: "PASS", readinessScore: Number.NaN, summary: { pass: 8, warn: 2, block: 0 } } });
+  const nanScore = buildDiagnosticReport({ ...fullInput(), preflight: validPreflight({ readinessScore: Number.NaN }) });
   assert.equal(nanScore.report.preflight?.readinessScore, null, "NaN readiness must become null, never a default like 100");
   assert.equal(nanScore.report.preflight?.readinessScore !== 100, true);
 
-  const infiniteScore = buildDiagnosticReport({ ...fullInput(), preflight: { status: "PASS", readinessScore: Number.POSITIVE_INFINITY, summary: { pass: 8, warn: 2, block: 0 } } });
+  const infiniteScore = buildDiagnosticReport({ ...fullInput(), preflight: validPreflight({ readinessScore: Number.POSITIVE_INFINITY }) });
   assert.equal(infiniteScore.report.preflight?.readinessScore, null);
 
-  const stringScore = buildDiagnosticReport({ ...fullInput(), preflight: { status: "PASS", readinessScore: "100" as unknown as number, summary: { pass: 8, warn: 2, block: 0 } } });
+  const stringScore = buildDiagnosticReport({ ...fullInput(), preflight: validPreflight({ readinessScore: "100" as unknown as number }) });
   assert.equal(stringScore.report.preflight?.readinessScore, null);
 
   const negativeCounts = buildDiagnosticReport({ ...fullInput(), policySummary: { totalPolicies: -1, appliedCount: 3, notConfiguredCount: 2, pendingCount: 0, items: [] } });
@@ -290,7 +339,7 @@ test("invalid numeric values are rejected or neutralized, never fabricated", () 
   assert.ok(negativeCounts.missingSections.includes("policySummary"));
   assert.throws(() => serializeDiagnosticReport(negativeCounts.report));
 
-  const invalidPreCounts = buildDiagnosticReport({ ...fullInput(), preflight: { status: "PASS", readinessScore: 90, summary: { pass: Number.NaN, warn: 2, block: 0 } } });
+  const invalidPreCounts = buildDiagnosticReport({ ...fullInput(), preflight: validPreflight({ summary: { pass: Number.NaN, warn: 2, block: 0 } }) });
   assert.equal(invalidPreCounts.isComplete, false);
   assert.ok(invalidPreCounts.missingSections.includes("preflight"));
 

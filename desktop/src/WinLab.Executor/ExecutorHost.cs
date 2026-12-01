@@ -303,6 +303,11 @@ namespace WinLab.Executor
                         }
 
                         var inv = await _scanner.ScanInventoryAsync(cancellationToken);
+                        if (inv.IsMock == true || string.IsNullOrWhiteSpace(inv.ComputerName))
+                        {
+                            return JsonSerializer.Serialize(IpcResponse<object>.Fail(id,
+                                "Inventário real indisponível para consultar políticas.", "POLICY_OBSERVATION_UNAVAILABLE"));
+                        }
                         IReadOnlyList<LocalUserDto>? knownAccounts = (OperatingSystem.IsWindows() || _hasCustomScanner) && inv.LocalUsers.Count > 0
                             ? inv.LocalUsers
                             : null;
@@ -320,7 +325,9 @@ namespace WinLab.Executor
                             return JsonSerializer.Serialize(failResp);
                         }
 
-                        var resp = IpcResponse<PolicyStateSummaryDto>.Ok(id, outcome.Summary!);
+                        var summary = outcome.Summary!;
+                        summary.Observation = new LocalPolicyObservation(inv.ComputerName, targetUserSid?.Trim(), inv.ScannedAt);
+                        var resp = IpcResponse<PolicyStateSummaryDto>.Ok(id, summary);
                         return JsonSerializer.Serialize(resp);
                     }
 

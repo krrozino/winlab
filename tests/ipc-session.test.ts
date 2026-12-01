@@ -9,7 +9,7 @@ import { MockDesktopAgent } from "../src/desktop/mock-agent";
 import { DemoBanner } from "../src/desktop/DemoBanner";
 import { OperatingMode } from "../src/lib/types";
 
-const ISO = "2026-11-11T12:00:00.000Z";
+const ISO = new Date().toISOString();
 
 function flush(): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, 0));
@@ -63,9 +63,18 @@ function mockInventory(isMock: boolean): MachineInventoryDto {
   };
 }
 
-const policySummary: PolicyStateSummaryDto = { totalPolicies: 5, appliedCount: 3, notConfiguredCount: 2, pendingCount: 0, items: [] };
+const policySummary: PolicyStateSummaryDto = {
+  totalPolicies: 0, appliedCount: 0, notConfiguredCount: 0, pendingCount: 0, items: [],
+  observation: {
+    computerName: "REAL-PC", targetUserSid: "S-1-5-21-1-1001",
+    observedAt: ISO, source: "windows-local-policy-probe"
+  }
+};
 const preflight: PreflightSnapshotWithMessage = {
-  computerName: "PC",
+  computerName: "REAL-PC",
+  isMock: false,
+  source: "windows-inventory",
+  observedAt: ISO,
   status: "PASS",
   readinessScore: 92,
   summary: { pass: 8, warn: 2, block: 0 },
@@ -125,6 +134,43 @@ function createHarness(sender?: Sender) {
 
   return { state, transport, session };
 }
+
+test("REAL session rejects mock or expired inventory before publishing any machine data", async () => {
+  for (const inventory of [mockInventory(true), { ...mockInventory(false), scannedAt: "2020-01-01T00:00:00Z" }]) {
+    const { state, transport, session } = createHarness();
+    const opening = session.switchMode("Real");
+    transport.respond(IPC_CONSTANTS.ACTION_SET_MODE, { success: true, data: { mode: "Real" } });
+    await flush();
+    transport.respond(IPC_CONSTANTS.ACTION_QUERY_INVENTORY, { success: true, data: inventory });
+    await opening;
+    assert.equal(state.inventory, null);
+    assert.equal(state.preflight, null);
+    assert.equal(state.policySummary, null);
+    assert.match(state.scanError ?? "", /simulado, vencido ou sem origem/);
+    assert.deepEqual(transport.sent, [IPC_CONSTANTS.ACTION_SET_MODE, IPC_CONSTANTS.ACTION_QUERY_INVENTORY]);
+  }
+});
+
+test("changing the REAL account hides the old policy summary and rejects a response for that account", async () => {
+  const { state, transport, session } = createHarness();
+  const opening = session.switchMode("Real");
+  transport.respond(IPC_CONSTANTS.ACTION_SET_MODE, { success: true, data: { mode: "Real" } });
+  await flush();
+  transport.respond(IPC_CONSTANTS.ACTION_QUERY_INVENTORY, { success: true, data: mockInventory(false) });
+  await flush();
+  transport.respond(IPC_CONSTANTS.ACTION_QUERY_POLICY_STATE, { success: true, data: policySummary });
+  await flush();
+  transport.respond(IPC_CONSTANTS.ACTION_QUERY_PREFLIGHT, { success: true, data: preflight });
+  await opening;
+  assert.equal(state.policySummary, policySummary);
+
+  const selecting = session.queryPoliciesForUser("S-1-5-21-1-1002");
+  assert.equal(state.policySummary, null);
+  transport.respond(IPC_CONSTANTS.ACTION_QUERY_POLICY_STATES, { success: true, data: policySummary });
+  assert.equal((await selecting)?.success, false);
+  assert.equal(state.policySummary, null);
+  assert.equal(state.preflight, preflight, "machine-scoped preflight is independent of the selected policy target");
+});
 
 test("stale initial load never repopulates state after a mode switch", async () => {
   const { state, transport, session } = createHarness();

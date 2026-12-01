@@ -20,6 +20,8 @@ import { DiagnosticReport } from "@/desktop/DiagnosticReport";
 import { FirstRunWizard, type WizardModeConnection } from "@/desktop/FirstRunWizard";
 import { DesktopControlCenter } from "@/desktop/DesktopControlCenter";
 import { ConnectionHandshakeState, MachineDataSession, PreflightSnapshotWithMessage, createProcessingCounter } from "@/desktop/machine-data-session";
+import { hasCurrentRealPolicySummary, hasCurrentRealPreflight, isCurrentRealInventory } from "@/desktop/diagnostic-provenance";
+import { useDiagnosticClock } from "@/desktop/use-diagnostic-clock";
 import "@/desktop/control-center.css";
 
 interface IpcLogEntry {
@@ -43,9 +45,9 @@ export default function DesktopPage() {
   }, []);
 
   // Estado do inventário e políticas obtidos via IPC
-  const [inventory, setInventory] = useState<MachineInventoryDto | null>(null);
-  const [policySummary, setPolicySummary] = useState<PolicyStateSummaryDto | null>(null);
-  const [preflightData, setPreflightData] = useState<PreflightSnapshotWithMessage | null>(null);
+  const [inventorySnapshot, setInventory] = useState<MachineInventoryDto | null>(null);
+  const [policySnapshot, setPolicySummary] = useState<PolicyStateSummaryDto | null>(null);
+  const [preflightSnapshot, setPreflightData] = useState<PreflightSnapshotWithMessage | null>(null);
   const [selectedUserSid, setSelectedUserSid] = useState<string | null>(null);
 
   // Estado da configuração ativa
@@ -58,9 +60,18 @@ export default function DesktopPage() {
   const [mode, setMode] = useState<OperatingMode>("Demo");
   const [showWizard, setShowWizard] = useState(false);
   const [showAdvanced, setShowAdvanced] = useState(false);
-  const [scanError, setScanError] = useState<string | null>(null);
+  const [scanFailure, setScanError] = useState<string | null>(null);
   const [isScanning, setIsScanning] = useState(false);
   const [connectionState, setConnectionState] = useState<ConnectionHandshakeState>("connected");
+  const now = useDiagnosticClock(
+    inventorySnapshot?.scannedAt, policySnapshot?.observation?.observedAt, preflightSnapshot?.observedAt
+  );
+  const inventory = mode === "Demo" || isCurrentRealInventory(inventorySnapshot, now) ? inventorySnapshot : null;
+  const policySummary = mode === "Demo" || hasCurrentRealPolicySummary(policySnapshot, inventory, selectedUserSid, now)
+    ? policySnapshot : null;
+  const preflightData = mode === "Demo" || hasCurrentRealPreflight(preflightSnapshot, inventory, now)
+    ? preflightSnapshot : null;
+  const scanError = scanFailure ?? (inventorySnapshot && !inventory ? "Inventário vencido. Atualize a leitura." : null);
 
   // Aba ativa da interface desktop
   const [activeTab, setActiveTab] = useState<
@@ -752,6 +763,7 @@ export default function DesktopPage() {
             inventory={inventory}
             policySummary={policySummary}
             preflightData={preflightData}
+            targetUserSid={selectedUserSid}
             isScanning={isScanning}
             scanError={scanError}
           />

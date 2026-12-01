@@ -274,7 +274,8 @@ export function DesktopControlCenter({
   const [localSelectedUserSid, setLocalSelectedUserSid] = useState<string | null>(
     externalSelectedUserSid ?? null
   );
-  const [displayPolicies, setDisplayPolicies] = useState<PolicyItemDto[] | null>(policyStates);
+  const [lastDisplayPolicies, setDisplayPolicies] = useState<PolicyItemDto[] | null>(policyStates);
+  const displayPolicies = mode === "Real" ? policyStates : lastDisplayPolicies;
   const [showReviewDrawer, setShowReviewDrawer] = useState(false);
   const [transactionHistory, setTransactionHistory] = useState<SessionTransactionEntry[]>([]);
   const [latestBaseline, setLatestBaseline] = useState<BaselineCreationResultDto | null>(null);
@@ -1547,7 +1548,7 @@ export function DesktopControlCenter({
               ? `Conectado a ${inventory?.computerName}`
               : mode === "Demo"
                 ? "Ambiente de Demonstração"
-                : "Prévia sem agente nativo"}
+                : "Inventário real indisponível"}
           </small>
         </div>
       </aside>
@@ -1556,7 +1557,7 @@ export function DesktopControlCenter({
         <header className="wl-header">
           <div className="wl-header-title">
             <span className="wl-overline">
-              WINLAB DESKTOP · {realConnected ? "COMPUTADOR REAL" : "MODO DEMONSTRAÇÃO"}
+              WINLAB DESKTOP · {mode === "Real" ? "COMPUTADOR REAL" : "MODO DEMONSTRAÇÃO"}
             </span>
             <h1>{sectionMeta.label}</h1>
           </div>
@@ -2533,7 +2534,7 @@ export function DesktopControlCenter({
                 inventory={inventory}
                 policySummary={
                   policySummary ??
-                  (displayPolicies
+                  (mode === "Demo" && displayPolicies
                     ? {
                         totalPolicies: displayPolicies.length,
                         appliedCount: appliedPoliciesCount,
@@ -2553,6 +2554,7 @@ export function DesktopControlCenter({
                     : null)
                 }
                 preflightData={preflightData ?? null}
+                targetUserSid={selectedUserSid}
                 isScanning={isScanning}
                 scanError={scanError}
               />

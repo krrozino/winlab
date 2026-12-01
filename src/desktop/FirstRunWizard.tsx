@@ -12,6 +12,8 @@ import {
 } from "./contracts";
 import { validateAccountsSafety } from "@/lib/validation";
 import { readPreflightSnapshot, type PreflightSnapshotWithMessage } from "./machine-data-session";
+import { hasCurrentRealPreflight, isCurrentRealInventory } from "./diagnostic-provenance";
+import { useDiagnosticClock } from "./use-diagnostic-clock";
 
 export function requestWizardPreflight(
   read: () => Promise<IpcResponse<PreflightSnapshotWithMessage>>,
@@ -154,7 +156,7 @@ export function FirstRunWizard({
   }
 
   // Step 2 State
-  const [inventory, setInventory] = useState<MachineInventoryDto | null>(null);
+  const [inventorySnapshot, setInventory] = useState<MachineInventoryDto | null>(null);
   const [isLoadingInventory, setIsLoadingInventory] = useState(false);
   const [inventoryError, setInventoryError] = useState<string | null>(null);
   const [studentUser, setStudentUser] = useState("");
@@ -170,7 +172,10 @@ export function FirstRunWizard({
   const [preflight, setPreflight] = useState(
     initialPreflightData ? { mode: initialMode, send, snapshot: initialPreflightData } : null
   );
-  const preflightData = modeReady && preflight?.mode === mode && preflight.send === send
+  const now = useDiagnosticClock(inventorySnapshot?.scannedAt, preflight?.snapshot.observedAt);
+  const inventory = mode === "Demo" || isCurrentRealInventory(inventorySnapshot, now) ? inventorySnapshot : null;
+  const preflightData = modeReady && preflight?.mode === mode && preflight.send === send &&
+    (mode === "Demo" || hasCurrentRealPreflight(preflight.snapshot, inventory, now))
     ? preflight.snapshot
     : null;
   const [isLoadingPreflight, setIsLoadingPreflight] = useState(false);
@@ -193,7 +198,7 @@ export function FirstRunWizard({
     sendIpc<MachineInventoryDto>(IPC_CONSTANTS.ACTION_QUERY_INVENTORY)
       .then((res) => {
         if (!active) return;
-        if (res.success && res.data) {
+        if (res.success && res.data && (mode === "Demo" || isCurrentRealInventory(res.data))) {
           setInventory(res.data);
           const users = res.data.localUsers || [];
           const standardUser = users.find((u) => !u.isAdmin && u.name.toLowerCase() === "aluno") || users.find((u) => !u.isAdmin);
@@ -213,7 +218,7 @@ export function FirstRunWizard({
     return () => {
       active = false;
     };
-  }, [currentStep, modeReady, sendIpc]);
+  }, [currentStep, mode, modeReady, sendIpc]);
 
   // A preflight response belongs to this visit to step 4 and this mode.
   useEffect(() => {
@@ -277,6 +282,7 @@ export function FirstRunWizard({
   // Step 4 Commit
   async function handleConfirmAndInitialize() {
     if (!canCommitBaseline) return;
+    if (mode === "Real" && !hasCurrentRealPreflight(preflightData, inventory)) return;
     setIsCreatingBaseline(true);
     setPreflightError(null);
 
@@ -744,9 +750,11 @@ export function FirstRunWizard({
                 </div>
               )}
 
-              {preflightError && (
+              {(preflightError || (!isLoadingPreflight && modeReady && !preflightData)) && (
                 <div role="alert" style={{ padding: 12, background: "rgba(231,76,60,0.15)", border: "1px solid #e74c3c", borderRadius: 8, marginBottom: 16 }}>
-                  <span style={{ color: "#e74c3c", fontSize: 13 }}>{preflightError}</span>
+                  <span style={{ color: "#e74c3c", fontSize: 13 }}>
+                    {preflightError || "Diagnóstico pré-voo indisponível. Atualize a leitura ou volte à descoberta."}
+                  </span>
                 </div>
               )}
 
