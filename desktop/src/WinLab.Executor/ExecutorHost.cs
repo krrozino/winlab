@@ -257,15 +257,9 @@ namespace WinLab.Executor
 
                     case IpcConstants.ActionQueryPreflight:
                     {
-                        var preflight = new
-                        {
-                            computerName = Environment.MachineName,
-                            status = "PASS",
-                            readinessScore = 100,
-                            summary = new { pass = 10, warn = 0, block = 0 },
-                            readinessMessage = "Estação pronta para configuração administrativa pelo WinLab."
-                        };
-                        var resp = IpcResponse<object>.Ok(id, preflight);
+                        var resp = IpcResponse<object>.Fail(id,
+                            "Diagnóstico pré-voo indisponível no executor.",
+                            "PREFLIGHT_UNAVAILABLE");
                         return JsonSerializer.Serialize(resp);
                     }
 

@@ -10,6 +10,17 @@ export interface PreflightSnapshotWithMessage {
   readinessMessage: string;
 }
 
+export function readPreflightSnapshot(response: IpcResponse<PreflightSnapshotWithMessage>): PreflightSnapshotWithMessage | null {
+  const data = response.data;
+  if (response.success !== true || !data) return null;
+  const { status, readinessScore, readinessMessage, summary } = data;
+  if (status !== "PASS" && status !== "WARN" && status !== "BLOCK") return null;
+  if (!Number.isFinite(readinessScore) || readinessScore < 0 || readinessScore > 100) return null;
+  if (typeof readinessMessage !== "string" || !summary) return null;
+  const counts = [summary.pass, summary.warn, summary.block];
+  return counts.every((count) => Number.isSafeInteger(count) && count >= 0) ? data : null;
+}
+
 export type ConnectionHandshakeState = "connecting" | "connected" | "failed";
 
 export interface MachineDataSessionCallbacks {
@@ -196,9 +207,7 @@ export class MachineDataSession {
 
     const preRes = await this.send<PreflightSnapshotWithMessage>(IPC_CONSTANTS.ACTION_QUERY_PREFLIGHT);
     if (!this.isCurrent(generation)) return;
-    if (preRes.success && preRes.data) {
-      callbacks.onPreflight(preRes.data);
-    }
+    callbacks.onPreflight(readPreflightSnapshot(preRes));
   }
 }
 

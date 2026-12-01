@@ -251,6 +251,38 @@ test("late preflight from the initial DEMO cannot repopulate state after a rapid
   assert.deepEqual(transport.pendingActions(), []);
 });
 
+test("unavailable or partial REAL preflight cannot be replaced by a stale DEMO result", async () => {
+  const responses = [
+    { success: false, error: "Diagnóstico pré-voo indisponível.", data: preflight },
+    { success: true, data: { status: "PASS", readinessScore: 100 } }
+  ];
+  for (const response of responses) {
+    const { state, transport, session } = createHarness();
+    const initial = session.loadInitial();
+    transport.respond(IPC_CONSTANTS.ACTION_QUERY_INVENTORY, { success: true, data: mockInventory(true) });
+    await flush();
+    transport.respond(IPC_CONSTANTS.ACTION_QUERY_POLICY_STATE, { success: true, data: policySummary });
+    await flush();
+
+    const switching = session.switchMode("Real");
+    transport.respond(IPC_CONSTANTS.ACTION_SET_MODE, { success: true, data: { mode: "Real" } });
+    await flush();
+    transport.respond(IPC_CONSTANTS.ACTION_QUERY_INVENTORY, { success: true, data: mockInventory(false) });
+    await flush();
+    transport.respond(IPC_CONSTANTS.ACTION_QUERY_POLICY_STATE, { success: true, data: policySummary });
+    await flush();
+    transport.respond(IPC_CONSTANTS.ACTION_QUERY_PREFLIGHT, { success: true, data: preflight });
+    await initial;
+    assert.equal(state.preflight, null);
+
+    transport.respond(IPC_CONSTANTS.ACTION_QUERY_PREFLIGHT, response);
+    await switching;
+    assert.equal(state.preflight, null);
+    assert.equal(state.inventory?.isMock, undefined);
+    assert.equal(state.connectionState, "connected");
+  }
+});
+
 test("mode.set failure is fail-closed: error state, no machine queries, no fake success", async () => {
   const { state, transport, session } = createHarness();
   const switching = session.switchMode("Real");

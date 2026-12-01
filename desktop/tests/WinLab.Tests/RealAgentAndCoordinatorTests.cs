@@ -109,6 +109,31 @@ namespace WinLab.Tests
         }
 
         [Fact]
+        public async Task ExecutorPreflight_ReportsUnavailableWithoutScanning()
+        {
+            const string request = """
+                {"id":"preflight-1","version":"1.0.0","type":"query","action":"preflight.query"}
+                """;
+            var registry = new InMemoryRegistryService();
+            var hive = new MockUserHiveManager();
+            var catalog = new PolicyCatalog(processChecker: _ => false);
+            var host = new ExecutorHost("unused", "fixture", 0, new UnusedScanner(), catalog, registry, hive,
+                new TransactionEngine(catalog, registry, hive, createDirectory: false));
+
+            var response = JsonSerializer.Deserialize<IpcResponse<object>>(await host.ProcessRequestAsync(request))!;
+            Assert.False(response.Success);
+            Assert.Equal("preflight-1", response.ReplyToId);
+            Assert.Equal("PREFLIGHT_UNAVAILABLE", response.ErrorCode);
+            Assert.Null(response.Data);
+        }
+
+        private sealed class UnusedScanner : IWindowsScanner
+        {
+            public Task<MachineInventoryDto> ScanInventoryAsync(CancellationToken cancellationToken = default) =>
+                throw new InvalidOperationException("The executor must not scan inventory for preflight.");
+        }
+
+        [Fact]
         public async Task StartupReads_InventoryPreflightAndPolicyStates_NeverTriggerElevatedExecutor()
         {
             var scanner = new FakeScanner();

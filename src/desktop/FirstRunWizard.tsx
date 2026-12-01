@@ -11,7 +11,7 @@ import {
   MachineInventoryDto
 } from "./contracts";
 import { validateAccountsSafety } from "@/lib/validation";
-import type { PreflightSnapshotWithMessage } from "./machine-data-session";
+import { readPreflightSnapshot, type PreflightSnapshotWithMessage } from "./machine-data-session";
 
 export function requestWizardPreflight(
   read: () => Promise<IpcResponse<PreflightSnapshotWithMessage>>,
@@ -22,11 +22,8 @@ export function requestWizardPreflight(
   void read().then(
     (response) => {
       if (!active) return;
-      if (response.success && response.data) {
-        onResult(response.data, null);
-      } else {
-        onResult(null, response.error || "Falha ao consultar verificações de diagnóstico pré-voo.");
-      }
+      const data = readPreflightSnapshot(response);
+      onResult(data, data ? null : response.error || "Diagnóstico pré-voo indisponível.");
     },
     (error: Error) => {
       if (active) onResult(null, error.message);

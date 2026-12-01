@@ -562,6 +562,18 @@ test("FirstRunWizard preflight ignores a late PASS when the new visit reports BL
   leaveSecondVisit();
 });
 
+test("FirstRunWizard rejects an incomplete PASS and reports preflight unavailable", async () => {
+  const outcome = await new Promise<{ data: PreflightSnapshotWithMessage | null; error: string | null }>((resolve) => {
+    requestWizardPreflight(async () => ({
+      id: "fixture-response",
+      replyToId: "fixture-request",
+      success: true,
+      data: { status: "PASS" } as PreflightSnapshotWithMessage
+    }), (data, error) => resolve({ data, error }));
+  });
+  assert.deepEqual(outcome, { data: null, error: "Diagnóstico pré-voo indisponível." });
+});
+
 test("FirstRunWizard baseline requires a current PASS or WARN and explicit confirmation", () => {
   assert.equal(evaluateBaselineCommitEligibility(true).canCommit, false);
   assert.equal(evaluateBaselineCommitEligibility(true, "UNAVAILABLE").canCommit, false);
