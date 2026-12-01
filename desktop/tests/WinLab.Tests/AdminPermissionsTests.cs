@@ -30,7 +30,7 @@ public sealed class AdminPermissionsTests : IDisposable
 
     public AdminPermissionsTests()
     {
-        var catalog = new PolicyCatalog(includeAdminPermissions: true);
+        var catalog = new PolicyCatalog(processChecker: _ => false, includeAdminPermissions: true);
         var hives = new MockUserHiveManager();
         _engine = new TransactionEngine(catalog, _registry, hives, _directory);
         var expansion = new ExpansionEngine(_registry, _ => (true, "Synthetic capability"));
@@ -250,7 +250,7 @@ public sealed class AdminPermissionsTests : IDisposable
     [Fact]
     public async Task ProtectedJournalPublishesNewStateWhileAPreviousRecordIsOpen()
     {
-        var engine = new TransactionEngine(new PolicyCatalog(), _registry, new MockUserHiveManager(), _directory,
+        var engine = new TransactionEngine(new PolicyCatalog(processChecker: _ => false), _registry, new MockUserHiveManager(), _directory,
             protectedRecordWriter: (file, mode) => new FileStream(file, mode, FileAccess.Write, FileShare.None));
         var applied = await engine.ApplyTransactionAsync(new ApplyTransactionRequestDto
         {

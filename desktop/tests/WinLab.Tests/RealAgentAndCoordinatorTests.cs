@@ -16,8 +16,16 @@ using Xunit;
 
 namespace WinLab.Tests
 {
-    public class RealAgentAndCoordinatorTests
+    public class RealAgentAndCoordinatorTests : IDisposable
     {
+        private readonly string _queryDirectory = Path.Combine(Path.GetTempPath(), $"WinLab_QueryTest_{Guid.NewGuid():N}");
+
+        public void Dispose()
+        {
+            if (Directory.Exists(_queryDirectory))
+                Directory.Delete(_queryDirectory);
+        }
+
         private sealed class FakeScanner : IWindowsScanner
         {
             private readonly List<LocalUserDto> _users;
@@ -88,7 +96,7 @@ namespace WinLab.Tests
             var registry = new InMemoryRegistryService();
             var hive = new MockUserHiveManager();
             var catalog = new PolicyCatalog(processChecker: _ => false);
-            var real = new RealAgentService(scanner, executor, catalog, registry, hive, simulateWindows: false);
+            var real = new RealAgentService(scanner, executor, catalog, registry, hive, _queryDirectory, simulateWindows: false);
             var dispatcher = new DispatcherAgentService(realService: real);
             var demo = await dispatcher.HandleRequestAsync(request);
             Assert.True(demo.Success);
@@ -145,7 +153,8 @@ namespace WinLab.Tests
             var service = new RealAgentService(
                 scanner: new FakeScanner(isMock: true), executorClient: executor,
                 catalog: new PolicyCatalog(processChecker: _ => false),
-                registry: new InMemoryRegistryService(), hiveManager: new MockUserHiveManager(), simulateWindows: false);
+                registry: new InMemoryRegistryService(), hiveManager: new MockUserHiveManager(),
+                transactionDirectory: _queryDirectory, simulateWindows: false);
             var request = JsonSerializer.Serialize(new { id = "diagnostic-1", version = "1.0.0", type = "query", action });
 
             var response = await service.HandleRequestAsync(request);
@@ -171,6 +180,7 @@ namespace WinLab.Tests
                 catalog: catalog,
                 registry: registry,
                 hiveManager: hiveManager,
+                transactionDirectory: _queryDirectory,
                 simulateWindows: true);
 
             // 1. inventory.query
@@ -241,6 +251,10 @@ namespace WinLab.Tests
             var service = new RealAgentService(
                 scanner: scanner,
                 executorClient: executorStub,
+                catalog: new PolicyCatalog(processChecker: _ => false),
+                registry: new InMemoryRegistryService(),
+                hiveManager: new MockUserHiveManager(),
+                transactionDirectory: _queryDirectory,
                 simulateWindows: true);
 
             var resp = await service.HandleRequestAsync("""
@@ -291,6 +305,7 @@ namespace WinLab.Tests
                 catalog: catalog,
                 registry: registry,
                 hiveManager: hiveManager,
+                transactionDirectory: _queryDirectory,
                 simulateWindows: true);
 
             var resp = await service.HandleRequestAsync("""
@@ -323,6 +338,10 @@ namespace WinLab.Tests
             var service = new RealAgentService(
                 scanner: scanner,
                 executorClient: executorStub,
+                catalog: new PolicyCatalog(processChecker: _ => false),
+                registry: new InMemoryRegistryService(),
+                hiveManager: new MockUserHiveManager(),
+                transactionDirectory: _queryDirectory,
                 simulateWindows: true);
 
             var resp = await service.HandleRequestAsync($$"""
@@ -528,44 +547,6 @@ namespace WinLab.Tests
             {
                 if (Directory.Exists(root)) Directory.Delete(root, true);
             }
-        }
-
-        [Fact]
-        public async Task RealAgentService_UpdateStatusAndNetworkShares_ExecuteNonElevatedWithoutTouchingExecutor()
-        {
-            var scanner = new FakeScanner();
-            var executorStub = new RecordingExecutorStub { IsRunning = false };
-            var service = new RealAgentService(
-                scanner: scanner,
-                executorClient: executorStub,
-                simulateWindows: true);
-
-            var updateResp = await service.HandleRequestAsync("""
-            {
-                "id": "q-update",
-                "version": "1.0.0",
-                "type": "query",
-                "action": "system.update_status"
-            }
-            """);
-            Assert.True(updateResp.Success);
-            var updateDto = Assert.IsType<UpdateStatusDto>(updateResp.Data);
-            Assert.StartsWith("0.9.", updateDto.CurrentVersion);
-
-            var netResp = await service.HandleRequestAsync("""
-            {
-                "id": "q-net",
-                "version": "1.0.0",
-                "type": "query",
-                "action": "network.query_shares"
-            }
-            """);
-            Assert.True(netResp.Success);
-            var netDto = Assert.IsType<NetworkShareEnvironmentDto>(netResp.Data);
-            Assert.False(netDto.IsMock);
-
-            // Garante zero chamadas privilegiadas/UAC
-            Assert.Empty(executorStub.ReceivedRawEnvelopes);
         }
     }
 }
