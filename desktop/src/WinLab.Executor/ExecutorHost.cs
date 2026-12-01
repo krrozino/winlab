@@ -284,12 +284,8 @@ namespace WinLab.Executor
 
                     case IpcConstants.ActionValidateConfig:
                     {
-                        var val = new
-                        {
-                            valid = true,
-                            message = "Configuração validada pelo executor com verificação de ambiente administrativo."
-                        };
-                        var resp = IpcResponse<object>.Ok(id, val);
+                        var resp = IpcResponse<object>.Fail(id, "Validação no computador real indisponível.",
+                            IpcConstants.ErrorConfigValidationUnavailable);
                         return JsonSerializer.Serialize(resp);
                     }
 

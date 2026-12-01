@@ -51,7 +51,8 @@ export default function DesktopPage() {
   // Estado da configuração ativa
   const [config, setConfig] = useState<Config>(defaultConfig);
   const [activePresetId, setActivePresetId] = useState<PresetId>("microlins");
-  const [importStatus, setImportStatus] = useState<string | null>(null);
+  const [importStatus, setImportStatus] = useState<{ message: string; validatedInDemo: boolean } | null>(null);
+  const importRequest = useRef(0);
 
   // Modo de operação (Demo vs Real) e Assistente Inicial
   const [mode, setMode] = useState<OperatingMode>("Demo");
@@ -118,7 +119,11 @@ export default function DesktopPage() {
 
   useEffect(() => {
     const session = new MachineDataSession(sendIpcMessage, {
-      onModeChange: setMode,
+      onModeChange: (nextMode) => {
+        importRequest.current += 1;
+        setImportStatus(null);
+        setMode(nextMode);
+      },
       onConnectionState: setConnectionState,
       onInventory: setInventory,
       onPolicySummary: setPolicySummary,
@@ -147,7 +152,7 @@ export default function DesktopPage() {
 
   const confirmWizardMode = useCallback((targetMode: OperatingMode) =>
     sessionRef.current?.confirmMode(targetMode) ?? Promise.resolve("A sessão do WinLab ainda não está disponível."), []);
-  const sendWizardIpc = useCallback(async function sendWizardIpc<T>(targetMode: OperatingMode, action: string, payload?: unknown) {
+  const sendInConfirmedMode = useCallback(async function sendInConfirmedMode<T>(targetMode: OperatingMode, action: string, payload?: unknown) {
     const session = sessionRef.current;
     if (!session) throw new Error("A sessão do WinLab ainda não está disponível.");
     return session.sendInMode<T>(targetMode, action, payload);
@@ -155,7 +160,7 @@ export default function DesktopPage() {
   const wizardConnection: WizardModeConnection = {
     confirmedMode: connectionState === "connected" ? mode : null,
     confirmMode: confirmWizardMode,
-    send: sendWizardIpc
+    send: sendInConfirmedMode
   };
 
   // Seleciona um preset
@@ -169,16 +174,38 @@ export default function DesktopPage() {
   async function handleFileImport(event: React.ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0];
     if (!file) return;
+    const request = ++importRequest.current;
+    setImportStatus(null);
 
+    let imported: Config;
     try {
-      const text = await file.text();
-      const imported = parseConfigJson(text);
-      setConfig(imported);
-      setImportStatus(`Configuração importada com sucesso: "${imported.profileName}".`);
-      await sendIpcMessage(IPC_CONSTANTS.ACTION_VALIDATE_CONFIG, { profileName: imported.profileName });
+      imported = parseConfigJson(await file.text());
     } catch (err) {
-      setImportStatus(`Falha na importação: ${(err as Error).message}`);
+      if (request === importRequest.current) {
+        setImportStatus({ message: `Falha na importação: ${(err as Error).message}`, validatedInDemo: false });
+      }
+      return;
     }
+    if (request !== importRequest.current) return;
+    setConfig(imported);
+    const importedMessage = `Perfil "${imported.profileName}" importado.`;
+    setImportStatus({ message: `${importedMessage} Consultando a validação.`, validatedInDemo: false });
+
+    let validatedInDemo = false;
+    try {
+      const response = await sendInConfirmedMode<{ valid?: boolean }>(mode, IPC_CONSTANTS.ACTION_VALIDATE_CONFIG, {
+        profileName: imported.profileName
+      });
+      validatedInDemo = mode === "Demo" && response.success && response.data?.valid === true;
+    } catch {
+      // Uma troca de modo ou falha de comunicação pode invalidar a consulta.
+    }
+    if (request !== importRequest.current) return;
+
+    const validationMessage = validatedInDemo
+      ? "Validação em demonstração concluída."
+      : mode === "Real" ? "Validação no computador real indisponível." : "Validação em demonstração indisponível.";
+    setImportStatus({ message: `${importedMessage} ${validationMessage}`, validatedInDemo });
   }
 
   // Exporta arquivo config.json
@@ -962,22 +989,23 @@ export default function DesktopPage() {
 
             {importStatus && (
               <div
+                role="status"
                 style={{
                   padding: 12,
                   borderRadius: 10,
-                  background: importStatus.includes("sucesso")
+                  background: importStatus.validatedInDemo
                     ? "rgba(83, 209, 138, 0.1)"
                     : "rgba(255, 122, 24, 0.1)",
                   border: "1px solid",
-                  borderColor: importStatus.includes("sucesso")
+                  borderColor: importStatus.validatedInDemo
                     ? "rgba(83, 209, 138, 0.3)"
                     : "rgba(255, 122, 24, 0.3)",
-                  color: importStatus.includes("sucesso") ? "var(--success)" : "var(--accent-2)",
+                  color: importStatus.validatedInDemo ? "var(--success)" : "var(--accent-2)",
                   fontSize: 13,
                   marginBottom: 18
                 }}
               >
-                {importStatus}
+                {importStatus.message}
               </div>
             )}
 

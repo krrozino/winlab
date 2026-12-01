@@ -75,6 +75,40 @@ namespace WinLab.Tests
         }
 
         [Fact]
+        public async Task ConfigValidation_IsUnavailableInRealModeAndExecutor_ButDemoStillWorks()
+        {
+            const string request = """
+                {"id":"validate-1","version":"1.0.0","type":"query","action":"config.validate",
+                 "payload":{"profileName":"Perfil de teste"}}
+                """;
+            var scanner = new FakeScanner();
+            var executor = new RecordingExecutorStub();
+            var registry = new InMemoryRegistryService();
+            var hive = new MockUserHiveManager();
+            var catalog = new PolicyCatalog(processChecker: _ => false);
+            var real = new RealAgentService(scanner, executor, catalog, registry, hive, simulateWindows: false);
+            var dispatcher = new DispatcherAgentService(realService: real);
+            var demo = await dispatcher.HandleRequestAsync(request);
+            Assert.True(demo.Success);
+            Assert.True(JsonSerializer.SerializeToElement(demo.Data).GetProperty("valid").GetBoolean());
+
+            dispatcher.SetMode("Real");
+            var host = new ExecutorHost("unused", "fixture", 0, scanner, catalog, registry, hive,
+                new TransactionEngine(catalog, registry, hive, createDirectory: false));
+
+            var realResponse = await dispatcher.HandleRequestAsync(request);
+            var executorResponse = JsonSerializer.Deserialize<IpcResponse<object>>(await host.ProcessRequestAsync(request))!;
+            foreach (var response in new[] { realResponse, executorResponse })
+            {
+                Assert.False(response.Success);
+                Assert.Equal("validate-1", response.ReplyToId);
+                Assert.Equal("CONFIG_VALIDATION_UNAVAILABLE", response.ErrorCode);
+                Assert.Null(response.Data);
+            }
+            Assert.Empty(executor.ReceivedRawEnvelopes);
+        }
+
+        [Fact]
         public async Task StartupReads_InventoryPreflightAndPolicyStates_NeverTriggerElevatedExecutor()
         {
             var scanner = new FakeScanner();

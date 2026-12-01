@@ -221,11 +221,8 @@ namespace WinLab.Desktop.Services
 
                     case IpcConstants.ActionValidateConfig:
                     {
-                        return IpcResponse<object>.Ok(id, new
-                        {
-                            valid = true,
-                            message = "Configuração validada com sucesso no computador real."
-                        });
+                        return IpcResponse<object>.Fail(id, "Validação no computador real indisponível.",
+                            IpcConstants.ErrorConfigValidationUnavailable);
                     }
 
                     case IpcConstants.ActionQueryPolicyCatalog:
