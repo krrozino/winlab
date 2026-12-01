@@ -136,7 +136,7 @@ namespace WinLab.Contracts.Policies
                         Risk = policy.Risk,
                         CurrentState = PolicyState.Inconclusive,
                         DesiredState = PolicyState.NotConfigured,
-                        ConfiguredState = PolicyState.NotConfigured,
+                        ConfiguredState = PolicyState.Inconclusive,
                         EffectiveState = PolicyEffectiveState.Inconclusive,
                         RequiresLogoff = policy.RequiresLogoff,
                         RequiresRestart = policy.RequiresRestart,
@@ -184,11 +184,11 @@ namespace WinLab.Contracts.Policies
                 {
                     pendingCount++;
                 }
-                else if (probe.IsActive || probe.EffectiveState == PolicyEffectiveState.Applied)
+                else if (probe.EffectiveState == PolicyEffectiveState.Applied)
                 {
                     appliedCount++;
                 }
-                else if (probe.EffectiveState == PolicyEffectiveState.NotConfigured)
+                else if (!probe.IsActive && probe.EffectiveState == PolicyEffectiveState.NotConfigured)
                 {
                     notConfiguredCount++;
                 }

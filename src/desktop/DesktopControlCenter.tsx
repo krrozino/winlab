@@ -5,8 +5,6 @@ import type { Config, OperatingMode, PresetId } from "@/lib/types";
 import type {
   ApplyTransactionResultDto,
   BaselineCreationResultDto,
-  DesktopIpcTransport,
-  IpcEnvelope,
   IpcResponse,
   LocalUserDto,
   MachineInventoryDto,
@@ -65,7 +63,7 @@ import {
   type AdminDrawerPreviewState
 } from "@/desktop/ReviewDrawer";
 import { DiagnosticReport } from "@/desktop/DiagnosticReport";
-import { FirstRunWizard } from "@/desktop/FirstRunWizard";
+import { FirstRunWizard, type WizardModeConnection } from "@/desktop/FirstRunWizard";
 import { presets, getPreset } from "@/lib/presets";
 import { parseConfigJson, serializeConfig } from "@/lib/config-io";
 import {
@@ -95,6 +93,7 @@ export interface DesktopControlCenterProps {
   onChangeMode: (mode: OperatingMode) => void | Promise<void>;
   onRefresh: () => void | Promise<void>;
   onAdvanced?: () => void;
+  wizardConnection?: WizardModeConnection;
   sendIpc: <T>(action: string, payload?: unknown) => Promise<IpcResponse<T>>;
   initialSection?: DesktopSection;
   adminCapabilitiesOverride?: Partial<AdminBackendCapabilities>;
@@ -249,6 +248,7 @@ export function DesktopControlCenter({
   onChangeMode,
   onRefresh,
   onAdvanced,
+  wizardConnection,
   sendIpc,
   initialSection = "overview",
   adminCapabilitiesOverride,
@@ -274,7 +274,8 @@ export function DesktopControlCenter({
   const [localSelectedUserSid, setLocalSelectedUserSid] = useState<string | null>(
     externalSelectedUserSid ?? null
   );
-  const [displayPolicies, setDisplayPolicies] = useState<PolicyItemDto[] | null>(policyStates);
+  const [lastDisplayPolicies, setDisplayPolicies] = useState<PolicyItemDto[] | null>(policyStates);
+  const displayPolicies = mode === "Real" ? policyStates : lastDisplayPolicies;
   const [showReviewDrawer, setShowReviewDrawer] = useState(false);
   const [transactionHistory, setTransactionHistory] = useState<SessionTransactionEntry[]>([]);
   const [latestBaseline, setLatestBaseline] = useState<BaselineCreationResultDto | null>(null);
@@ -1438,15 +1439,6 @@ export function DesktopControlCenter({
     ).slice(0, 8);
   }, [globalSearch]);
 
-  const wizardTransport: DesktopIpcTransport = useMemo(
-    () => ({
-      isRunning: true,
-      mode: mode === "Real" ? "Native IPC" : "Demo IPC",
-      handleRequest: <T,>(envelope: IpcEnvelope) => sendIpc<T>(envelope.action, envelope.payload)
-    }),
-    [mode, sendIpc]
-  );
-
   const sectionMeta =
     DESKTOP_NAVIGATION_ITEMS.find((item) => item.id === section) ?? DESKTOP_NAVIGATION_ITEMS[0];
   const helpContent = SECTION_HELP_CONTENT[section];
@@ -1556,7 +1548,7 @@ export function DesktopControlCenter({
               ? `Conectado a ${inventory?.computerName}`
               : mode === "Demo"
                 ? "Ambiente de Demonstração"
-                : "Prévia sem agente nativo"}
+                : "Inventário real indisponível"}
           </small>
         </div>
       </aside>
@@ -1565,7 +1557,7 @@ export function DesktopControlCenter({
         <header className="wl-header">
           <div className="wl-header-title">
             <span className="wl-overline">
-              WINLAB DESKTOP · {realConnected ? "COMPUTADOR REAL" : "MODO DEMONSTRAÇÃO"}
+              WINLAB DESKTOP · {mode === "Real" ? "COMPUTADOR REAL" : "MODO DEMONSTRAÇÃO"}
             </span>
             <h1>{sectionMeta.label}</h1>
           </div>
@@ -1772,19 +1764,15 @@ export function DesktopControlCenter({
           </div>
         )}
 
-        {showWizardModal && (
+        {showWizardModal && wizardConnection && (
           <FirstRunWizard
-            transport={wizardTransport}
+            connection={wizardConnection}
             isWebView2Available={native}
             initialMode={mode}
-            onComplete={({ mode: newMode, config: newConfig }) => {
+            onComplete={({ config: newConfig }) => {
               setConfig(newConfig);
               setShowWizardModal(false);
-              if (newMode !== mode) {
-                void onChangeMode(newMode);
-              } else {
-                void onRefresh();
-              }
+              void onRefresh();
             }}
             onCancel={() => setShowWizardModal(false)}
           />
@@ -2038,6 +2026,7 @@ export function DesktopControlCenter({
                   type="button"
                   className="wl-button secondary"
                   onClick={() => setShowWizardModal(true)}
+                  disabled={!wizardConnection}
                 >
                   Abrir Assistente Inicial
                 </button>
@@ -2545,7 +2534,7 @@ export function DesktopControlCenter({
                 inventory={inventory}
                 policySummary={
                   policySummary ??
-                  (displayPolicies
+                  (mode === "Demo" && displayPolicies
                     ? {
                         totalPolicies: displayPolicies.length,
                         appliedCount: appliedPoliciesCount,
@@ -2565,6 +2554,7 @@ export function DesktopControlCenter({
                     : null)
                 }
                 preflightData={preflightData ?? null}
+                targetUserSid={selectedUserSid}
                 isScanning={isScanning}
                 scanError={scanError}
               />
@@ -2819,6 +2809,7 @@ export function DesktopControlCenter({
                   type="button"
                   className="wl-button secondary"
                   onClick={() => setShowWizardModal(true)}
+                  disabled={!wizardConnection}
                 >
                   Assistente Inicial
                 </button>

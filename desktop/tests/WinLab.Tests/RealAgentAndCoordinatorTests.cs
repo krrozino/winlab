@@ -21,9 +21,11 @@ namespace WinLab.Tests
         private sealed class FakeScanner : IWindowsScanner
         {
             private readonly List<LocalUserDto> _users;
+            private readonly bool _isMock;
 
-            public FakeScanner(List<LocalUserDto>? users = null)
+            public FakeScanner(List<LocalUserDto>? users = null, bool isMock = false)
             {
+                _isMock = isMock;
                 _users = users ?? new List<LocalUserDto>
                 {
                     new() { Name = "Administrador", Enabled = true, IsAdmin = true, Sid = "S-1-5-21-9000-500" },
@@ -38,7 +40,7 @@ namespace WinLab.Tests
                 return Task.FromResult(new MachineInventoryDto
                 {
                     ComputerName = "ESTACAO-LAB-01",
-                    IsMock = false,
+                    IsMock = _isMock,
                     Windows = new WindowsInfoDto
                     {
                         Caption = "Windows 11 Pro",
@@ -72,6 +74,85 @@ namespace WinLab.Tests
                 }
                 return IpcResponse<object>.Ok("stub", new { delegated = true });
             }
+        }
+
+        [Fact]
+        public async Task ConfigValidation_IsUnavailableInRealModeAndExecutor_ButDemoStillWorks()
+        {
+            const string request = """
+                {"id":"validate-1","version":"1.0.0","type":"query","action":"config.validate",
+                 "payload":{"profileName":"Perfil de teste"}}
+                """;
+            var scanner = new FakeScanner();
+            var executor = new RecordingExecutorStub();
+            var registry = new InMemoryRegistryService();
+            var hive = new MockUserHiveManager();
+            var catalog = new PolicyCatalog(processChecker: _ => false);
+            var real = new RealAgentService(scanner, executor, catalog, registry, hive, simulateWindows: false);
+            var dispatcher = new DispatcherAgentService(realService: real);
+            var demo = await dispatcher.HandleRequestAsync(request);
+            Assert.True(demo.Success);
+            Assert.True(JsonSerializer.SerializeToElement(demo.Data).GetProperty("valid").GetBoolean());
+
+            dispatcher.SetMode("Real");
+            var host = new ExecutorHost("unused", "fixture", 0, scanner, catalog, registry, hive,
+                new TransactionEngine(catalog, registry, hive, createDirectory: false));
+
+            var realResponse = await dispatcher.HandleRequestAsync(request);
+            var executorResponse = JsonSerializer.Deserialize<IpcResponse<object>>(await host.ProcessRequestAsync(request))!;
+            foreach (var response in new[] { realResponse, executorResponse })
+            {
+                Assert.False(response.Success);
+                Assert.Equal("validate-1", response.ReplyToId);
+                Assert.Equal("CONFIG_VALIDATION_UNAVAILABLE", response.ErrorCode);
+                Assert.Null(response.Data);
+            }
+            Assert.Empty(executor.ReceivedRawEnvelopes);
+        }
+
+        [Fact]
+        public async Task ExecutorPreflight_ReportsUnavailableWithoutScanning()
+        {
+            const string request = """
+                {"id":"preflight-1","version":"1.0.0","type":"query","action":"preflight.query"}
+                """;
+            var registry = new InMemoryRegistryService();
+            var hive = new MockUserHiveManager();
+            var catalog = new PolicyCatalog(processChecker: _ => false);
+            var host = new ExecutorHost("unused", "fixture", 0, new UnusedScanner(), catalog, registry, hive,
+                new TransactionEngine(catalog, registry, hive, createDirectory: false));
+
+            var response = JsonSerializer.Deserialize<IpcResponse<object>>(await host.ProcessRequestAsync(request))!;
+            Assert.False(response.Success);
+            Assert.Equal("preflight-1", response.ReplyToId);
+            Assert.Equal("PREFLIGHT_UNAVAILABLE", response.ErrorCode);
+            Assert.Null(response.Data);
+        }
+
+        private sealed class UnusedScanner : IWindowsScanner
+        {
+            public Task<MachineInventoryDto> ScanInventoryAsync(CancellationToken cancellationToken = default) =>
+                throw new InvalidOperationException("The executor must not scan inventory for preflight.");
+        }
+
+        [Theory]
+        [InlineData("inventory.query", "MOCK_IN_REAL_MODE")]
+        [InlineData("preflight.query", "PREFLIGHT_UNAVAILABLE")]
+        [InlineData("policy.query_states", "POLICY_OBSERVATION_UNAVAILABLE")]
+        public async Task RealAgent_RejectsMockInventoryBeforePublishingObservations(string action, string errorCode)
+        {
+            var executor = new RecordingExecutorStub { IsRunning = true };
+            var service = new RealAgentService(
+                scanner: new FakeScanner(isMock: true), executorClient: executor,
+                catalog: new PolicyCatalog(processChecker: _ => false),
+                registry: new InMemoryRegistryService(), hiveManager: new MockUserHiveManager(), simulateWindows: false);
+            var request = JsonSerializer.Serialize(new { id = "diagnostic-1", version = "1.0.0", type = "query", action });
+
+            var response = await service.HandleRequestAsync(request);
+            Assert.False(response.Success);
+            Assert.Equal(errorCode, response.ErrorCode);
+            Assert.Null(response.Data);
+            Assert.Empty(executor.ReceivedRawEnvelopes);
         }
 
         [Fact]
@@ -113,6 +194,11 @@ namespace WinLab.Tests
             }
             """);
             Assert.True(preResp.Success);
+            var preflight = JsonSerializer.SerializeToElement(preResp.Data);
+            Assert.Equal("ESTACAO-LAB-01", preflight.GetProperty("computerName").GetString());
+            Assert.Equal("windows-inventory", preflight.GetProperty("source").GetString());
+            Assert.False(preflight.GetProperty("isMock").GetBoolean());
+            Assert.True(DateTimeOffset.TryParse(preflight.GetProperty("observedAt").GetString(), out _));
 
             // 3. policy.query_state (legacy alias) without allowElevation
             var polSingularResp = await service.HandleRequestAsync("""
@@ -137,6 +223,11 @@ namespace WinLab.Tests
             }
             """);
             Assert.True(polPluralResp.Success);
+            var observation = Assert.IsType<PolicyStateSummaryDto>(polPluralResp.Data).Observation!;
+            Assert.Equal("ESTACAO-LAB-01", observation.ComputerName);
+            Assert.Equal("S-1-5-21-9000-1002", observation.TargetUserSid);
+            Assert.Equal("windows-local-policy-probe", observation.Source);
+            Assert.True(DateTimeOffset.TryParse(observation.ObservedAt, out _));
 
             // Nenhum prompt UAC / executor elevado foi disparado nas leituras iniciais!
             Assert.Empty(executorStub.ReceivedRawEnvelopes);

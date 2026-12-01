@@ -18,6 +18,7 @@ namespace WinLab.Contracts
         // Ações de Validação e Pré-visualização (Read-Only / Dry-Run)
         public const string ActionPreviewPolicyDiff = "policy.preview_diff";
         public const string ActionValidateConfig = "config.validate";
+        public const string ErrorConfigValidationUnavailable = "CONFIG_VALIDATION_UNAVAILABLE";
 
         // Ações de Criação de Baseline e Diagnóstico de Ambiente
         public const string ActionCreateBaseline = "baseline.create";

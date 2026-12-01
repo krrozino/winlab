@@ -1,13 +1,25 @@
 import { IPC_CONSTANTS, IpcResponse, MachineInventoryDto, PolicyStateSummaryDto } from "./contracts";
 import { OperatingMode } from "../lib/types";
 import { getEligibleTargetUsers } from "./policy-state-machine";
+import { hasCurrentRealPolicySummary, hasCurrentRealPreflight, isCurrentRealInventory, type PreflightEvidence } from "./diagnostic-provenance";
 
-export interface PreflightSnapshotWithMessage {
+export interface PreflightSnapshotWithMessage extends PreflightEvidence {
   computerName: string;
   status: string;
   readinessScore: number;
   summary: { pass: number; warn: number; block: number };
   readinessMessage: string;
+}
+
+export function readPreflightSnapshot(response: IpcResponse<PreflightSnapshotWithMessage>): PreflightSnapshotWithMessage | null {
+  const data = response.data;
+  if (response.success !== true || !data) return null;
+  const { status, readinessScore, readinessMessage, summary } = data;
+  if (status !== "PASS" && status !== "WARN" && status !== "BLOCK") return null;
+  if (!Number.isFinite(readinessScore) || readinessScore < 0 || readinessScore > 100) return null;
+  if (typeof readinessMessage !== "string" || !summary) return null;
+  const counts = [summary.pass, summary.warn, summary.block];
+  return counts.every((count) => Number.isSafeInteger(count) && count >= 0) ? data : null;
 }
 
 export type ConnectionHandshakeState = "connecting" | "connected" | "failed";
@@ -25,11 +37,15 @@ export interface MachineDataSessionCallbacks {
 
 export type IpcSender = <T>(action: string, payload?: unknown) => Promise<IpcResponse<T>>;
 
+const MODE_UNCONFIRMED = "O modo selecionado não está confirmado. Confirme o modo e tente novamente.";
+
 export class MachineDataSession {
   private generation = 0;
   private policyQueryGeneration = 0;
   private disposed = false;
+  private confirmedMode: OperatingMode | null = "Demo"; // Initial browser session.
   private selectedUserSid: string | null = null;
+  private inventory: MachineInventoryDto | null = null;
 
   constructor(private readonly send: IpcSender, private readonly callbacks: MachineDataSessionCallbacks) {}
 
@@ -62,11 +78,31 @@ export class MachineDataSession {
     }
   }
 
-  async switchMode(targetMode: OperatingMode): Promise<void> {
+  async confirmMode(targetMode: OperatingMode): Promise<string | null> {
+    if (this.disposed) return MODE_UNCONFIRMED;
+    if (this.confirmedMode === targetMode) return null;
+    return this.switchMode(targetMode);
+  }
+
+  async sendInMode<T>(mode: OperatingMode, action: string, payload?: unknown): Promise<IpcResponse<T>> {
+    const generation = this.generation;
+    if (!this.isCurrent(generation) || this.confirmedMode !== mode) {
+      throw new Error(MODE_UNCONFIRMED);
+    }
+    const response = await this.send<T>(action, payload);
+    if (!this.isCurrent(generation) || this.confirmedMode !== mode) {
+      throw new Error(MODE_UNCONFIRMED);
+    }
+    return response;
+  }
+
+  async switchMode(targetMode: OperatingMode): Promise<string | null> {
     const generation = ++this.generation;
+    this.confirmedMode = null;
     this.policyQueryGeneration += 1;
     const callbacks = this.callbacks;
 
+    this.inventory = null;
     callbacks.onInventory(null);
     callbacks.onPolicySummary(null);
     callbacks.onPreflight(null);
@@ -77,21 +113,26 @@ export class MachineDataSession {
 
     try {
       const setRes = await this.send<{ mode?: string }>(IPC_CONSTANTS.ACTION_SET_MODE, { mode: targetMode });
-      if (!this.isCurrent(generation)) return;
+      if (!this.isCurrent(generation)) return MODE_UNCONFIRMED;
 
       if (!setRes.success || typeof setRes.data?.mode !== "string" || setRes.data.mode.toLowerCase() !== targetMode.toLowerCase()) {
+        const error = setRes.error || `Falha ao alternar para o modo ${targetMode === "Real" ? "Computador Real" : "Demonstração"}.`;
         callbacks.onConnectionState("failed");
-        callbacks.onScanError(setRes.error || `Falha ao alternar para o modo ${targetMode === "Real" ? "Computador Real" : "Demonstração"}.`);
-        return;
+        callbacks.onScanError(error);
+        return error;
       }
 
+      this.confirmedMode = targetMode;
       callbacks.onConnectionState("connected");
       await this.queryMachineData(generation);
+      return this.isCurrent(generation) ? null : MODE_UNCONFIRMED;
     } catch (err) {
-      if (this.isCurrent(generation)) {
-        callbacks.onConnectionState("failed");
-        callbacks.onScanError((err as Error).message);
-      }
+      if (!this.isCurrent(generation)) return MODE_UNCONFIRMED;
+      const error = (err as Error).message;
+      this.confirmedMode = null;
+      callbacks.onConnectionState("failed");
+      callbacks.onScanError(error);
+      return error;
     } finally {
       if (this.isCurrent(generation)) {
         callbacks.onScanning(false);
@@ -106,10 +147,14 @@ export class MachineDataSession {
     targetUserSid: string | null,
     options?: { allowElevation?: boolean }
   ): Promise<IpcResponse<PolicyStateSummaryDto> | null> {
+    if (this.disposed || this.confirmedMode === null) return null;
+
     const generation = this.generation;
     const policyGen = ++this.policyQueryGeneration;
     this.selectedUserSid = targetUserSid;
     this.callbacks.onSelectedUserSidChange?.(targetUserSid);
+    const real = this.confirmedMode === "Real";
+    if (real) this.callbacks.onPolicySummary(null);
 
     const payload = targetUserSid
       ? {
@@ -130,6 +175,9 @@ export class MachineDataSession {
     }
 
     if (polRes.success && polRes.data) {
+      if (real && !hasCurrentRealPolicySummary(polRes.data, this.inventory, targetUserSid)) {
+        return { ...polRes, success: false, data: undefined, error: "Consulta de políticas sem origem ou leitura atual." };
+      }
       this.callbacks.onPolicySummary(polRes.data);
     }
 
@@ -138,10 +186,16 @@ export class MachineDataSession {
 
   private async queryMachineData(generation: number): Promise<void> {
     const callbacks = this.callbacks;
+    const real = this.confirmedMode === "Real";
 
     const invRes = await this.send<MachineInventoryDto>(IPC_CONSTANTS.ACTION_QUERY_INVENTORY);
     if (!this.isCurrent(generation)) return;
+    if (real && (!invRes.success || !isCurrentRealInventory(invRes.data))) {
+      callbacks.onScanError(invRes.error || "Inventário real simulado, vencido ou sem origem. Atualize a leitura.");
+      return;
+    }
     if (invRes.success && invRes.data) {
+      this.inventory = invRes.data;
       callbacks.onInventory(invRes.data);
       const eligible = getEligibleTargetUsers(invRes.data.localUsers);
       const stillValid =
@@ -155,21 +209,23 @@ export class MachineDataSession {
       callbacks.onScanError(invRes.error || "Falha ao consultar o inventário do computador.");
     }
 
-    const policyPayload = this.selectedUserSid ? { targetUserSid: this.selectedUserSid } : undefined;
+    const policyGen = this.policyQueryGeneration;
+    const targetUserSid = this.selectedUserSid;
+    const policyPayload = targetUserSid ? { targetUserSid } : undefined;
     const polRes = await this.send<PolicyStateSummaryDto>(
       IPC_CONSTANTS.ACTION_QUERY_POLICY_STATE,
       policyPayload
     );
     if (!this.isCurrent(generation)) return;
-    if (polRes.success && polRes.data) {
+    if (this.isCurrentPolicyQuery(generation, policyGen) && polRes.success && polRes.data &&
+      (!real || hasCurrentRealPolicySummary(polRes.data, this.inventory, targetUserSid))) {
       callbacks.onPolicySummary(polRes.data);
     }
 
     const preRes = await this.send<PreflightSnapshotWithMessage>(IPC_CONSTANTS.ACTION_QUERY_PREFLIGHT);
     if (!this.isCurrent(generation)) return;
-    if (preRes.success && preRes.data) {
-      callbacks.onPreflight(preRes.data);
-    }
+    const preflight = readPreflightSnapshot(preRes);
+    callbacks.onPreflight(!real || hasCurrentRealPreflight(preflight, this.inventory) ? preflight : null);
   }
 }
 

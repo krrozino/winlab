@@ -257,15 +257,9 @@ namespace WinLab.Executor
 
                     case IpcConstants.ActionQueryPreflight:
                     {
-                        var preflight = new
-                        {
-                            computerName = Environment.MachineName,
-                            status = "PASS",
-                            readinessScore = 100,
-                            summary = new { pass = 10, warn = 0, block = 0 },
-                            readinessMessage = "Estação pronta para configuração administrativa pelo WinLab."
-                        };
-                        var resp = IpcResponse<object>.Ok(id, preflight);
+                        var resp = IpcResponse<object>.Fail(id,
+                            "Diagnóstico pré-voo indisponível no executor.",
+                            "PREFLIGHT_UNAVAILABLE");
                         return JsonSerializer.Serialize(resp);
                     }
 
@@ -284,12 +278,8 @@ namespace WinLab.Executor
 
                     case IpcConstants.ActionValidateConfig:
                     {
-                        var val = new
-                        {
-                            valid = true,
-                            message = "Configuração validada pelo executor com verificação de ambiente administrativo."
-                        };
-                        var resp = IpcResponse<object>.Ok(id, val);
+                        var resp = IpcResponse<object>.Fail(id, "Validação no computador real indisponível.",
+                            IpcConstants.ErrorConfigValidationUnavailable);
                         return JsonSerializer.Serialize(resp);
                     }
 
@@ -313,6 +303,11 @@ namespace WinLab.Executor
                         }
 
                         var inv = await _scanner.ScanInventoryAsync(cancellationToken);
+                        if (inv.IsMock == true || string.IsNullOrWhiteSpace(inv.ComputerName))
+                        {
+                            return JsonSerializer.Serialize(IpcResponse<object>.Fail(id,
+                                "Inventário real indisponível para consultar políticas.", "POLICY_OBSERVATION_UNAVAILABLE"));
+                        }
                         IReadOnlyList<LocalUserDto>? knownAccounts = (OperatingSystem.IsWindows() || _hasCustomScanner) && inv.LocalUsers.Count > 0
                             ? inv.LocalUsers
                             : null;
@@ -330,7 +325,9 @@ namespace WinLab.Executor
                             return JsonSerializer.Serialize(failResp);
                         }
 
-                        var resp = IpcResponse<PolicyStateSummaryDto>.Ok(id, outcome.Summary!);
+                        var summary = outcome.Summary!;
+                        summary.Observation = new LocalPolicyObservation(inv.ComputerName, targetUserSid?.Trim(), inv.ScannedAt);
+                        var resp = IpcResponse<PolicyStateSummaryDto>.Ok(id, summary);
                         return JsonSerializer.Serialize(resp);
                     }
 

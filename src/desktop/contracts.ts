@@ -268,6 +268,12 @@ export interface PolicyStateSummaryDto {
   notConfiguredCount: number;
   pendingCount: number;
   items: PolicyItemDto[];
+  observation?: {
+    computerName: string;
+    targetUserSid: string | null;
+    observedAt: string;
+    source: string;
+  } | null;
 }
 
 // Transaction Engine DTOs (Milestone 3)

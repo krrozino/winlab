@@ -139,6 +139,8 @@ namespace WinLab.Desktop.Services
                     case IpcConstants.ActionQueryInventory:
                     {
                         var inv = await _scanner.ScanInventoryAsync();
+                        if (inv.IsMock == true)
+                            return IpcResponse<object>.Fail(id, "Inventário simulado recebido no modo real.", "MOCK_IN_REAL_MODE");
                         return IpcResponse<object>.Ok(id, inv);
                     }
 
@@ -194,6 +196,11 @@ namespace WinLab.Desktop.Services
                     {
                         // Diagnóstico real não-elevado a partir do inventário local (nunca dispara UAC ao abrir o app)
                         var inv = await _scanner.ScanInventoryAsync();
+                        if (inv.IsMock == true || string.IsNullOrWhiteSpace(inv.ComputerName) ||
+                            string.IsNullOrWhiteSpace(inv.Windows.BuildNumber))
+                        {
+                            return IpcResponse<object>.Fail(id, "Inventário real indisponível para o diagnóstico pré-voo.", "PREFLIGHT_UNAVAILABLE");
+                        }
                         return IpcResponse<object>.Ok(id, BuildPreflightFromInventory(inv));
                     }
 
@@ -221,11 +228,8 @@ namespace WinLab.Desktop.Services
 
                     case IpcConstants.ActionValidateConfig:
                     {
-                        return IpcResponse<object>.Ok(id, new
-                        {
-                            valid = true,
-                            message = "Configuração validada com sucesso no computador real."
-                        });
+                        return IpcResponse<object>.Fail(id, "Validação no computador real indisponível.",
+                            IpcConstants.ErrorConfigValidationUnavailable);
                     }
 
                     case IpcConstants.ActionQueryPolicyCatalog:
@@ -368,6 +372,8 @@ namespace WinLab.Desktop.Services
 
             // Consulta contas locais sem UAC para validar existência, habilitação e imunidade administrativa
             var inv = await _scanner.ScanInventoryAsync();
+            if (inv.IsMock == true || string.IsNullOrWhiteSpace(inv.ComputerName))
+                return IpcResponse<object>.Fail(id, "Inventário real indisponível para consultar políticas.", "POLICY_OBSERVATION_UNAVAILABLE");
             IReadOnlyList<LocalUserDto>? knownAccounts = (_isWindows || _hasCustomScanner) && inv.LocalUsers.Count > 0
                 ? inv.LocalUsers
                 : null;
@@ -410,7 +416,9 @@ namespace WinLab.Desktop.Services
                 return IpcResponse<object>.Fail(id, outcome.Error!, outcome.ErrorCode!);
             }
 
-            return IpcResponse<object>.Ok(id, outcome.Summary!);
+            var summary = outcome.Summary!;
+            summary.Observation = new LocalPolicyObservation(inv.ComputerName, targetUserSid?.Trim(), inv.ScannedAt);
+            return IpcResponse<object>.Ok(id, summary);
         }
 
         private async Task<(bool IsValid, string? Error, string? ErrorCode)> ValidateTransactionTargetAsync(ApplyTransactionRequestDto req)
@@ -595,7 +603,10 @@ namespace WinLab.Desktop.Services
 
             return new
             {
-                computerName = string.IsNullOrWhiteSpace(inv.ComputerName) ? Environment.MachineName : inv.ComputerName,
+                computerName = inv.ComputerName,
+                source = "windows-inventory",
+                observedAt = inv.ScannedAt,
+                isMock = false,
                 status,
                 readinessScore = score,
                 summary = new { pass, warn, block },

@@ -425,6 +425,9 @@ namespace WinLab.Tests
             var incognito = outcome.Summary.Items.Single(i => i.Id == "browser.chrome.incognito");
             Assert.Equal(PolicyState.Drifted, incognito.CurrentState);
             Assert.NotEqual(PolicyState.NotConfigured, incognito.ConfiguredState);
+            Assert.Equal(outcome.Summary.Items.Count(i => i.EffectiveState == PolicyEffectiveState.Applied), outcome.Summary.AppliedCount);
+            Assert.True(outcome.Summary.TotalPolicies - outcome.Summary.AppliedCount -
+                outcome.Summary.NotConfiguredCount - outcome.Summary.PendingCount >= 2);
         }
 
         // =========================================================================

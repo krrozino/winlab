@@ -17,9 +17,11 @@ import { getConfigReview } from "@/lib/review";
 import { Config, OperatingMode, PresetId } from "@/lib/types";
 import { DemoBanner } from "@/desktop/DemoBanner";
 import { DiagnosticReport } from "@/desktop/DiagnosticReport";
-import { FirstRunWizard } from "@/desktop/FirstRunWizard";
+import { FirstRunWizard, type WizardModeConnection } from "@/desktop/FirstRunWizard";
 import { DesktopControlCenter } from "@/desktop/DesktopControlCenter";
 import { ConnectionHandshakeState, MachineDataSession, PreflightSnapshotWithMessage, createProcessingCounter } from "@/desktop/machine-data-session";
+import { hasCurrentRealPolicySummary, hasCurrentRealPreflight, isCurrentRealInventory } from "@/desktop/diagnostic-provenance";
+import { useDiagnosticClock } from "@/desktop/use-diagnostic-clock";
 import "@/desktop/control-center.css";
 
 interface IpcLogEntry {
@@ -43,23 +45,33 @@ export default function DesktopPage() {
   }, []);
 
   // Estado do inventário e políticas obtidos via IPC
-  const [inventory, setInventory] = useState<MachineInventoryDto | null>(null);
-  const [policySummary, setPolicySummary] = useState<PolicyStateSummaryDto | null>(null);
-  const [preflightData, setPreflightData] = useState<PreflightSnapshotWithMessage | null>(null);
+  const [inventorySnapshot, setInventory] = useState<MachineInventoryDto | null>(null);
+  const [policySnapshot, setPolicySummary] = useState<PolicyStateSummaryDto | null>(null);
+  const [preflightSnapshot, setPreflightData] = useState<PreflightSnapshotWithMessage | null>(null);
   const [selectedUserSid, setSelectedUserSid] = useState<string | null>(null);
 
   // Estado da configuração ativa
   const [config, setConfig] = useState<Config>(defaultConfig);
   const [activePresetId, setActivePresetId] = useState<PresetId>("microlins");
-  const [importStatus, setImportStatus] = useState<string | null>(null);
+  const [importStatus, setImportStatus] = useState<{ message: string; validatedInDemo: boolean } | null>(null);
+  const importRequest = useRef(0);
 
   // Modo de operação (Demo vs Real) e Assistente Inicial
   const [mode, setMode] = useState<OperatingMode>("Demo");
   const [showWizard, setShowWizard] = useState(false);
   const [showAdvanced, setShowAdvanced] = useState(false);
-  const [scanError, setScanError] = useState<string | null>(null);
+  const [scanFailure, setScanError] = useState<string | null>(null);
   const [isScanning, setIsScanning] = useState(false);
   const [connectionState, setConnectionState] = useState<ConnectionHandshakeState>("connected");
+  const now = useDiagnosticClock(
+    inventorySnapshot?.scannedAt, policySnapshot?.observation?.observedAt, preflightSnapshot?.observedAt
+  );
+  const inventory = mode === "Demo" || isCurrentRealInventory(inventorySnapshot, now) ? inventorySnapshot : null;
+  const policySummary = mode === "Demo" || hasCurrentRealPolicySummary(policySnapshot, inventory, selectedUserSid, now)
+    ? policySnapshot : null;
+  const preflightData = mode === "Demo" || hasCurrentRealPreflight(preflightSnapshot, inventory, now)
+    ? preflightSnapshot : null;
+  const scanError = scanFailure ?? (inventorySnapshot && !inventory ? "Inventário vencido. Atualize a leitura." : null);
 
   // Aba ativa da interface desktop
   const [activeTab, setActiveTab] = useState<
@@ -118,7 +130,11 @@ export default function DesktopPage() {
 
   useEffect(() => {
     const session = new MachineDataSession(sendIpcMessage, {
-      onModeChange: setMode,
+      onModeChange: (nextMode) => {
+        importRequest.current += 1;
+        setImportStatus(null);
+        setMode(nextMode);
+      },
       onConnectionState: setConnectionState,
       onInventory: setInventory,
       onPolicySummary: setPolicySummary,
@@ -145,6 +161,19 @@ export default function DesktopPage() {
     await session.switchMode(targetMode);
   }
 
+  const confirmWizardMode = useCallback((targetMode: OperatingMode) =>
+    sessionRef.current?.confirmMode(targetMode) ?? Promise.resolve("A sessão do WinLab ainda não está disponível."), []);
+  const sendInConfirmedMode = useCallback(async function sendInConfirmedMode<T>(targetMode: OperatingMode, action: string, payload?: unknown) {
+    const session = sessionRef.current;
+    if (!session) throw new Error("A sessão do WinLab ainda não está disponível.");
+    return session.sendInMode<T>(targetMode, action, payload);
+  }, []);
+  const wizardConnection: WizardModeConnection = {
+    confirmedMode: connectionState === "connected" ? mode : null,
+    confirmMode: confirmWizardMode,
+    send: sendInConfirmedMode
+  };
+
   // Seleciona um preset
   function selectPreset(id: PresetId) {
     const presetConfig = getPreset(id);
@@ -156,16 +185,38 @@ export default function DesktopPage() {
   async function handleFileImport(event: React.ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0];
     if (!file) return;
+    const request = ++importRequest.current;
+    setImportStatus(null);
 
+    let imported: Config;
     try {
-      const text = await file.text();
-      const imported = parseConfigJson(text);
-      setConfig(imported);
-      setImportStatus(`Configuração importada com sucesso: "${imported.profileName}".`);
-      await sendIpcMessage(IPC_CONSTANTS.ACTION_VALIDATE_CONFIG, { profileName: imported.profileName });
+      imported = parseConfigJson(await file.text());
     } catch (err) {
-      setImportStatus(`Falha na importação: ${(err as Error).message}`);
+      if (request === importRequest.current) {
+        setImportStatus({ message: `Falha na importação: ${(err as Error).message}`, validatedInDemo: false });
+      }
+      return;
     }
+    if (request !== importRequest.current) return;
+    setConfig(imported);
+    const importedMessage = `Perfil "${imported.profileName}" importado.`;
+    setImportStatus({ message: `${importedMessage} Consultando a validação.`, validatedInDemo: false });
+
+    let validatedInDemo = false;
+    try {
+      const response = await sendInConfirmedMode<{ valid?: boolean }>(mode, IPC_CONSTANTS.ACTION_VALIDATE_CONFIG, {
+        profileName: imported.profileName
+      });
+      validatedInDemo = mode === "Demo" && response.success && response.data?.valid === true;
+    } catch {
+      // Uma troca de modo ou falha de comunicação pode invalidar a consulta.
+    }
+    if (request !== importRequest.current) return;
+
+    const validationMessage = validatedInDemo
+      ? "Validação em demonstração concluída."
+      : mode === "Real" ? "Validação no computador real indisponível." : "Validação em demonstração indisponível.";
+    setImportStatus({ message: `${importedMessage} ${validationMessage}`, validatedInDemo });
   }
 
   // Exporta arquivo config.json
@@ -234,7 +285,8 @@ export default function DesktopPage() {
         scanError={scanError}
         isScanning={isScanning}
         onChangeMode={handleToggleMode}
-        onRefresh={() => sessionRef.current?.switchMode(mode)}
+        onRefresh={() => handleToggleMode(mode)}
+        wizardConnection={wizardConnection}
         onAdvanced={() => setShowAdvanced(true)}
         sendIpc={sendIpcMessage}
       />
@@ -285,14 +337,12 @@ export default function DesktopPage() {
       {/* First-Run Configuration Wizard (Feature 14) */}
       {showWizard && (
         <FirstRunWizard
-          transport={transport}
+          connection={wizardConnection}
           isWebView2Available={isNativeWebView2}
           initialMode={mode}
-          onComplete={({ mode: newMode, config: newConfig }) => {
-            setMode(newMode);
+          onComplete={({ config: newConfig }) => {
             setConfig(newConfig);
             setShowWizard(false);
-            handleToggleMode(newMode);
           }}
           onCancel={() => setShowWizard(false)}
         />
@@ -713,6 +763,7 @@ export default function DesktopPage() {
             inventory={inventory}
             policySummary={policySummary}
             preflightData={preflightData}
+            targetUserSid={selectedUserSid}
             isScanning={isScanning}
             scanError={scanError}
           />
@@ -950,22 +1001,23 @@ export default function DesktopPage() {
 
             {importStatus && (
               <div
+                role="status"
                 style={{
                   padding: 12,
                   borderRadius: 10,
-                  background: importStatus.includes("sucesso")
+                  background: importStatus.validatedInDemo
                     ? "rgba(83, 209, 138, 0.1)"
                     : "rgba(255, 122, 24, 0.1)",
                   border: "1px solid",
-                  borderColor: importStatus.includes("sucesso")
+                  borderColor: importStatus.validatedInDemo
                     ? "rgba(83, 209, 138, 0.3)"
                     : "rgba(255, 122, 24, 0.3)",
-                  color: importStatus.includes("sucesso") ? "var(--success)" : "var(--accent-2)",
+                  color: importStatus.validatedInDemo ? "var(--success)" : "var(--accent-2)",
                   fontSize: 13,
                   marginBottom: 18
                 }}
               >
-                {importStatus}
+                {importStatus.message}
               </div>
             )}
 

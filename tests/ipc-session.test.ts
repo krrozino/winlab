@@ -9,7 +9,7 @@ import { MockDesktopAgent } from "../src/desktop/mock-agent";
 import { DemoBanner } from "../src/desktop/DemoBanner";
 import { OperatingMode } from "../src/lib/types";
 
-const ISO = "2026-11-11T12:00:00.000Z";
+const ISO = new Date().toISOString();
 
 function flush(): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, 0));
@@ -63,9 +63,18 @@ function mockInventory(isMock: boolean): MachineInventoryDto {
   };
 }
 
-const policySummary: PolicyStateSummaryDto = { totalPolicies: 5, appliedCount: 3, notConfiguredCount: 2, pendingCount: 0, items: [] };
+const policySummary: PolicyStateSummaryDto = {
+  totalPolicies: 0, appliedCount: 0, notConfiguredCount: 0, pendingCount: 0, items: [],
+  observation: {
+    computerName: "REAL-PC", targetUserSid: "S-1-5-21-1-1001",
+    observedAt: ISO, source: "windows-local-policy-probe"
+  }
+};
 const preflight: PreflightSnapshotWithMessage = {
-  computerName: "PC",
+  computerName: "REAL-PC",
+  isMock: false,
+  source: "windows-inventory",
+  observedAt: ISO,
   status: "PASS",
   readinessScore: 92,
   summary: { pass: 8, warn: 2, block: 0 },
@@ -125,6 +134,43 @@ function createHarness(sender?: Sender) {
 
   return { state, transport, session };
 }
+
+test("REAL session rejects mock or expired inventory before publishing any machine data", async () => {
+  for (const inventory of [mockInventory(true), { ...mockInventory(false), scannedAt: "2020-01-01T00:00:00Z" }]) {
+    const { state, transport, session } = createHarness();
+    const opening = session.switchMode("Real");
+    transport.respond(IPC_CONSTANTS.ACTION_SET_MODE, { success: true, data: { mode: "Real" } });
+    await flush();
+    transport.respond(IPC_CONSTANTS.ACTION_QUERY_INVENTORY, { success: true, data: inventory });
+    await opening;
+    assert.equal(state.inventory, null);
+    assert.equal(state.preflight, null);
+    assert.equal(state.policySummary, null);
+    assert.match(state.scanError ?? "", /simulado, vencido ou sem origem/);
+    assert.deepEqual(transport.sent, [IPC_CONSTANTS.ACTION_SET_MODE, IPC_CONSTANTS.ACTION_QUERY_INVENTORY]);
+  }
+});
+
+test("changing the REAL account hides the old policy summary and rejects a response for that account", async () => {
+  const { state, transport, session } = createHarness();
+  const opening = session.switchMode("Real");
+  transport.respond(IPC_CONSTANTS.ACTION_SET_MODE, { success: true, data: { mode: "Real" } });
+  await flush();
+  transport.respond(IPC_CONSTANTS.ACTION_QUERY_INVENTORY, { success: true, data: mockInventory(false) });
+  await flush();
+  transport.respond(IPC_CONSTANTS.ACTION_QUERY_POLICY_STATE, { success: true, data: policySummary });
+  await flush();
+  transport.respond(IPC_CONSTANTS.ACTION_QUERY_PREFLIGHT, { success: true, data: preflight });
+  await opening;
+  assert.equal(state.policySummary, policySummary);
+
+  const selecting = session.queryPoliciesForUser("S-1-5-21-1-1002");
+  assert.equal(state.policySummary, null);
+  transport.respond(IPC_CONSTANTS.ACTION_QUERY_POLICY_STATES, { success: true, data: policySummary });
+  assert.equal((await selecting)?.success, false);
+  assert.equal(state.policySummary, null);
+  assert.equal(state.preflight, preflight, "machine-scoped preflight is independent of the selected policy target");
+});
 
 test("stale initial load never repopulates state after a mode switch", async () => {
   const { state, transport, session } = createHarness();
@@ -224,6 +270,65 @@ test("responses resolved after a newer toggle started are dropped mid-generation
   assert.equal(state.isScanning, false);
 });
 
+test("late preflight from the initial DEMO cannot repopulate state after a rapid toggle fails", async () => {
+  const { state, transport, session } = createHarness();
+  const initial = session.loadInitial();
+  transport.respond(IPC_CONSTANTS.ACTION_QUERY_INVENTORY, { success: true, data: mockInventory(true) });
+  await flush();
+  transport.respond(IPC_CONSTANTS.ACTION_QUERY_POLICY_STATE, { success: true, data: policySummary });
+  await flush();
+
+  const toReal = session.switchMode("Real");
+  const toDemo = session.switchMode("Demo");
+  const toRealAgain = session.switchMode("Real");
+  transport.respond(IPC_CONSTANTS.ACTION_SET_MODE, { success: true, data: { mode: "Real" } });
+  transport.respond(IPC_CONSTANTS.ACTION_SET_MODE, { success: true, data: { mode: "Demo" } });
+  transport.respond(IPC_CONSTANTS.ACTION_SET_MODE, { success: false, error: "Tempo limite simulado." });
+  await Promise.all([toReal, toDemo, toRealAgain]);
+
+  transport.respond(IPC_CONSTANTS.ACTION_QUERY_PREFLIGHT, { success: true, data: preflight });
+  await initial;
+  assert.equal(state.connectionState, "failed");
+  assert.equal(state.scanError, "Tempo limite simulado.");
+  assert.equal(state.inventory, null);
+  assert.equal(state.policySummary, null);
+  assert.equal(state.preflight, null);
+  assert.equal(state.isScanning, false);
+  assert.deepEqual(transport.pendingActions(), []);
+});
+
+test("unavailable or partial REAL preflight cannot be replaced by a stale DEMO result", async () => {
+  const responses = [
+    { success: false, error: "Diagnóstico pré-voo indisponível.", data: preflight },
+    { success: true, data: { status: "PASS", readinessScore: 100 } }
+  ];
+  for (const response of responses) {
+    const { state, transport, session } = createHarness();
+    const initial = session.loadInitial();
+    transport.respond(IPC_CONSTANTS.ACTION_QUERY_INVENTORY, { success: true, data: mockInventory(true) });
+    await flush();
+    transport.respond(IPC_CONSTANTS.ACTION_QUERY_POLICY_STATE, { success: true, data: policySummary });
+    await flush();
+
+    const switching = session.switchMode("Real");
+    transport.respond(IPC_CONSTANTS.ACTION_SET_MODE, { success: true, data: { mode: "Real" } });
+    await flush();
+    transport.respond(IPC_CONSTANTS.ACTION_QUERY_INVENTORY, { success: true, data: mockInventory(false) });
+    await flush();
+    transport.respond(IPC_CONSTANTS.ACTION_QUERY_POLICY_STATE, { success: true, data: policySummary });
+    await flush();
+    transport.respond(IPC_CONSTANTS.ACTION_QUERY_PREFLIGHT, { success: true, data: preflight });
+    await initial;
+    assert.equal(state.preflight, null);
+
+    transport.respond(IPC_CONSTANTS.ACTION_QUERY_PREFLIGHT, response);
+    await switching;
+    assert.equal(state.preflight, null);
+    assert.equal(state.inventory?.isMock, undefined);
+    assert.equal(state.connectionState, "connected");
+  }
+});
+
 test("mode.set failure is fail-closed: error state, no machine queries, no fake success", async () => {
   const { state, transport, session } = createHarness();
   const switching = session.switchMode("Real");
@@ -238,6 +343,53 @@ test("mode.set failure is fail-closed: error state, no machine queries, no fake 
   assert.equal(state.policySummary, null);
   assert.equal(state.preflight, null);
   assert.equal(state.isScanning, false);
+});
+
+test("user policy queries wait for mode confirmation and stay blocked on mode.set failure", async () => {
+  const { state, transport, session } = createHarness();
+  const previousSid = "S-1-5-21-1-1001";
+  const nextSid = "S-1-5-21-1-1002";
+  const staleQuery = session.queryPoliciesForUser(previousSid);
+
+  const toReal = session.switchMode("Real");
+  const toDemo = session.switchMode("Demo");
+  const duringSwitch = session.queryPoliciesForUser(nextSid);
+  assert.deepEqual(transport.sent, [
+    IPC_CONSTANTS.ACTION_QUERY_POLICY_STATES,
+    IPC_CONSTANTS.ACTION_SET_MODE,
+    IPC_CONSTANTS.ACTION_SET_MODE
+  ]);
+  assert.equal(await duringSwitch, null);
+
+  transport.respond(IPC_CONSTANTS.ACTION_SET_MODE, { success: true, data: { mode: "Real" } });
+  await toReal;
+  assert.equal(state.connectionState, "connecting");
+  transport.respond(IPC_CONSTANTS.ACTION_SET_MODE, { success: false, error: "Falha simulada de modo." });
+  await toDemo;
+  transport.respond(IPC_CONSTANTS.ACTION_QUERY_POLICY_STATES, { success: true, data: policySummary });
+  assert.equal(await staleQuery, null);
+  assert.equal(state.connectionState, "failed");
+  assert.equal(state.scanError, "Falha simulada de modo.");
+  assert.equal(state.policySummary, null);
+  assert.equal(await session.queryPoliciesForUser(nextSid), null);
+  assert.deepEqual(transport.pendingActions(), []);
+
+  const retry = session.switchMode("Demo");
+  transport.respond(IPC_CONSTANTS.ACTION_SET_MODE, { success: true, data: { mode: "Demo" } });
+  await flush();
+  const currentQuery = session.queryPoliciesForUser(nextSid);
+  transport.respond(IPC_CONSTANTS.ACTION_QUERY_POLICY_STATES, { success: true, data: policySummary });
+  assert.equal((await currentQuery)?.data, policySummary);
+
+  transport.respond(IPC_CONSTANTS.ACTION_QUERY_INVENTORY, { success: true, data: mockInventory(true) });
+  await flush();
+  transport.respond(IPC_CONSTANTS.ACTION_QUERY_POLICY_STATE, { success: true, data: policySummary });
+  await flush();
+  transport.respond(IPC_CONSTANTS.ACTION_QUERY_PREFLIGHT, { success: true, data: preflight });
+  await retry;
+  assert.equal(state.connectionState, "connected");
+  assert.equal(state.inventory?.isMock, true);
+  assert.equal(state.scanError, null);
 });
 
 test("mode.set success with a mismatched active mode is rejected", async () => {
@@ -580,4 +732,47 @@ test("MockDesktopAgent handles mode.set with C# dispatcher parity", async () => 
   const unknown = await agent.handleRequest<{ mode: string }>(envelope(IPC_CONSTANTS.ACTION_SET_MODE, { mode: "Bogus" }));
   assert.equal(unknown.success, true, "mock mirrors the C# dispatcher, which defaults unknown modes to Demo");
   assert.equal(unknown.data?.mode, "Demo");
+});
+
+test("wizard IPC rejects mismatched and unconfirmed modes without dispatching", async () => {
+  const { session, transport } = createHarness();
+  const baseline = IPC_CONSTANTS.ACTION_CREATE_BASELINE;
+  const inventory = IPC_CONSTANTS.ACTION_QUERY_INVENTORY;
+  assert.equal(await session.confirmMode("Demo"), null);
+  await assert.rejects(session.sendInMode("Real", inventory));
+  assert.deepEqual(transport.sent, []);
+
+  const pending = session.confirmMode("Real");
+  await assert.rejects(session.sendInMode("Demo", baseline));
+  await assert.rejects(session.sendInMode("Real", inventory));
+  transport.respond(IPC_CONSTANTS.ACTION_SET_MODE, { success: true, data: { mode: "Demo" } });
+  assert.ok(await pending);
+  await assert.rejects(session.sendInMode("Real", baseline));
+
+  const timeout = session.confirmMode("Real");
+  transport.respond(IPC_CONSTANTS.ACTION_SET_MODE, { success: false, error: "Timeout simulado" });
+  assert.equal(await timeout, "Timeout simulado");
+  await assert.rejects(session.sendInMode("Demo", inventory));
+  assert.deepEqual(transport.sent, [IPC_CONSTANTS.ACTION_SET_MODE, IPC_CONSTANTS.ACTION_SET_MODE]);
+});
+
+test("wizard IPC dispatches only after matching mode acknowledgement and drops a stale response", async () => {
+  const { session, transport } = createHarness();
+  const switching = session.confirmMode("Real");
+  transport.respond(IPC_CONSTANTS.ACTION_SET_MODE, { success: true, data: { mode: "Real" } });
+  await flush();
+  transport.respond(IPC_CONSTANTS.ACTION_QUERY_INVENTORY, { success: true, data: mockInventory(false) });
+  await flush();
+  transport.respond(IPC_CONSTANTS.ACTION_QUERY_POLICY_STATE, { success: true, data: policySummary });
+  await flush();
+  transport.respond(IPC_CONSTANTS.ACTION_QUERY_PREFLIGHT, { success: true, data: preflight });
+  assert.equal(await switching, null);
+
+  const wizardRead = session.sendInMode("Real", IPC_CONSTANTS.ACTION_QUERY_PREFLIGHT);
+  const rejectingRead = assert.rejects(wizardRead);
+  const leaving = session.confirmMode("Demo");
+  transport.respond(IPC_CONSTANTS.ACTION_QUERY_PREFLIGHT, { success: true, data: preflight });
+  await rejectingRead;
+  transport.respond(IPC_CONSTANTS.ACTION_SET_MODE, { success: false, error: "Falha simulada" });
+  assert.equal(await leaving, "Falha simulada");
 });

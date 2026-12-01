@@ -1,4 +1,5 @@
 import { MachineInventoryDto, PolicyStateSummaryDto } from "./contracts";
+import { hasCurrentRealPolicySummary, hasCurrentRealPreflight, isCurrentRealInventory, type PreflightEvidence } from "./diagnostic-provenance";
 
 export const DIAGNOSTIC_REPORT_SCHEMA_VERSION = "1.0.0";
 
@@ -6,7 +7,7 @@ export type ReportOrigin = "DEMO" | "REAL";
 
 export type OriginIntegrity = "CONSISTENT" | "MOCK_DATA_IN_REAL_MODE";
 
-export interface PreflightSnapshot {
+export interface PreflightSnapshot extends PreflightEvidence {
   status: string;
   readinessScore: number;
   summary: { pass: number; warn: number; block: number };
@@ -18,6 +19,7 @@ export interface DiagnosticReportInput {
   inventory: MachineInventoryDto | null;
   policySummary: PolicyStateSummaryDto | null;
   preflight: PreflightSnapshot | null;
+  targetUserSid?: string | null;
 }
 
 export interface DiagnosticReportSystemSection {
@@ -43,6 +45,10 @@ export interface DiagnosticReportPolicySection {
   applied: number;
   notConfigured: number;
   pendingAction: number;
+  unverified?: number;
+  groupPolicy?: "UNAVAILABLE";
+  observedAt?: string;
+  scope?: "MACHINE_ONLY" | "TARGET_USER";
 }
 
 export interface DiagnosticReportPreflightSection {
@@ -51,6 +57,8 @@ export interface DiagnosticReportPreflightSection {
   pass: number;
   warn: number;
   block: number;
+  observedAt?: string;
+  source?: "windows-inventory";
 }
 
 export interface DiagnosticReport {
@@ -140,7 +148,7 @@ function buildInventoryMetrics(inventory: MachineInventoryDto | null): Diagnosti
   };
 }
 
-function buildPolicySection(summary: PolicyStateSummaryDto | null): DiagnosticReportPolicySection | null {
+function buildPolicySection(summary: PolicyStateSummaryDto | null, real: boolean): DiagnosticReportPolicySection | null {
   if (!summary || typeof summary !== "object") return null;
 
   const { totalPolicies, appliedCount, notConfiguredCount, pendingCount } = summary;
@@ -152,13 +160,19 @@ function buildPolicySection(summary: PolicyStateSummaryDto | null): DiagnosticRe
     totalPolicies,
     applied: appliedCount,
     notConfigured: notConfiguredCount,
-    pendingAction: pendingCount
+    pendingAction: pendingCount,
+    ...(real && summary.observation && {
+      unverified: totalPolicies - appliedCount - notConfiguredCount - pendingCount,
+      groupPolicy: "UNAVAILABLE",
+      observedAt: summary.observation.observedAt,
+      scope: summary.observation.targetUserSid === null ? "MACHINE_ONLY" : "TARGET_USER"
+    })
   };
 }
 
-function buildPreflightSection(preflight: PreflightSnapshot | null): DiagnosticReportPreflightSection | null {
+function buildPreflightSection(preflight: PreflightSnapshot | null, real: boolean): DiagnosticReportPreflightSection | null {
   if (!preflight || typeof preflight !== "object") return null;
-  if (typeof preflight.status !== "string" || !preflight.status.trim()) return null;
+  if (preflight.status !== "PASS" && preflight.status !== "WARN" && preflight.status !== "BLOCK") return null;
 
   const summary = preflight.summary;
   if (!summary || typeof summary !== "object") return null;
@@ -171,7 +185,8 @@ function buildPreflightSection(preflight: PreflightSnapshot | null): DiagnosticR
     readinessScore: sanitizeReadinessScore(preflight.readinessScore),
     pass: summary.pass,
     warn: summary.warn,
-    block: summary.block
+    block: summary.block,
+    ...(real && { observedAt: preflight.observedAt, source: "windows-inventory" })
   };
 }
 
@@ -182,16 +197,22 @@ export function buildDiagnosticReport(input: DiagnosticReportInput): DiagnosticR
 
   const originIntegrity: OriginIntegrity =
     input.mode === "Real" && input.inventory?.isMock === true ? "MOCK_DATA_IN_REAL_MODE" : "CONSISTENT";
+  const real = input.mode === "Real";
+  const now = Date.parse(input.generatedAt);
+  const inventory = !real || isCurrentRealInventory(input.inventory, now) ? input.inventory : null;
+  const policies = !real || hasCurrentRealPolicySummary(input.policySummary, inventory, input.targetUserSid ?? null, now)
+    ? input.policySummary : null;
+  const preflight = !real || hasCurrentRealPreflight(input.preflight, inventory, now) ? input.preflight : null;
 
   const report: DiagnosticReport = {
     schemaVersion: DIAGNOSTIC_REPORT_SCHEMA_VERSION,
     generatedAt: input.generatedAt,
     origin: input.mode === "Real" ? "REAL" : "DEMO",
     originIntegrity,
-    system: buildSystemSection(input.inventory),
-    inventoryMetrics: buildInventoryMetrics(input.inventory),
-    policySummary: buildPolicySection(input.policySummary),
-    preflight: buildPreflightSection(input.preflight)
+    system: buildSystemSection(inventory),
+    inventoryMetrics: buildInventoryMetrics(inventory),
+    policySummary: buildPolicySection(policies, real),
+    preflight: buildPreflightSection(preflight, real)
   };
 
   const missingSections: string[] = [];
