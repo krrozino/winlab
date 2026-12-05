@@ -41,6 +41,7 @@ const MODE_UNCONFIRMED = "O modo selecionado não está confirmado. Confirme o m
 
 export class MachineDataSession {
   private generation = 0;
+  private machineQueryGeneration = 0;
   private policyQueryGeneration = 0;
   private disposed = false;
   private confirmedMode: OperatingMode | null = "Demo"; // Initial browser session.
@@ -84,6 +85,23 @@ export class MachineDataSession {
     return this.switchMode(targetMode);
   }
 
+  async refresh(): Promise<void> {
+    if (this.disposed || this.confirmedMode === null) return;
+    const generation = this.generation;
+    const queryGeneration = ++this.machineQueryGeneration;
+    this.callbacks.onScanError(null);
+    this.callbacks.onScanning(true);
+    try {
+      await this.queryMachineData(generation, queryGeneration);
+    } catch (error) {
+      if (this.isCurrent(generation) && queryGeneration === this.machineQueryGeneration) {
+        this.invalidateInventory((error as Error).message);
+      }
+    } finally {
+      if (this.isCurrent(generation) && queryGeneration === this.machineQueryGeneration) this.callbacks.onScanning(false);
+    }
+  }
+
   async sendInMode<T>(mode: OperatingMode, action: string, payload?: unknown): Promise<IpcResponse<T>> {
     const generation = this.generation;
     if (!this.isCurrent(generation) || this.confirmedMode !== mode) {
@@ -97,12 +115,15 @@ export class MachineDataSession {
   }
 
   async switchMode(targetMode: OperatingMode): Promise<string | null> {
+    if (this.disposed) return MODE_UNCONFIRMED;
     const generation = ++this.generation;
     this.confirmedMode = null;
     this.policyQueryGeneration += 1;
     const callbacks = this.callbacks;
 
     this.inventory = null;
+    this.selectedUserSid = null;
+    callbacks.onSelectedUserSidChange?.(null);
     callbacks.onInventory(null);
     callbacks.onPolicySummary(null);
     callbacks.onPreflight(null);
@@ -138,6 +159,17 @@ export class MachineDataSession {
         callbacks.onScanning(false);
       }
     }
+  }
+
+  private invalidateInventory(error: string): void {
+    this.inventory = null;
+    this.selectedUserSid = null;
+    this.policyQueryGeneration += 1;
+    this.callbacks.onInventory(null);
+    this.callbacks.onSelectedUserSidChange?.(null);
+    this.callbacks.onPolicySummary(null);
+    this.callbacks.onPreflight(null);
+    this.callbacks.onScanError(error);
   }
 
   /**
@@ -184,14 +216,15 @@ export class MachineDataSession {
     return polRes;
   }
 
-  private async queryMachineData(generation: number): Promise<void> {
+  private async queryMachineData(generation: number, queryGeneration = ++this.machineQueryGeneration): Promise<void> {
     const callbacks = this.callbacks;
     const real = this.confirmedMode === "Real";
+    const isCurrent = () => this.isCurrent(generation) && queryGeneration === this.machineQueryGeneration;
 
     const invRes = await this.send<MachineInventoryDto>(IPC_CONSTANTS.ACTION_QUERY_INVENTORY);
-    if (!this.isCurrent(generation)) return;
+    if (!isCurrent()) return;
     if (real && (!invRes.success || !isCurrentRealInventory(invRes.data))) {
-      callbacks.onScanError(invRes.error || "Inventário real simulado, vencido ou sem origem. Atualize a leitura.");
+      this.invalidateInventory(invRes.error || "Inventário real simulado, vencido ou sem origem. Atualize a leitura.");
       return;
     }
     if (invRes.success && invRes.data) {
@@ -206,7 +239,8 @@ export class MachineDataSession {
         callbacks.onSelectedUserSidChange?.(this.selectedUserSid);
       }
     } else {
-      callbacks.onScanError(invRes.error || "Falha ao consultar o inventário do computador.");
+      this.invalidateInventory(invRes.error || "Falha ao consultar o inventário do computador.");
+      return;
     }
 
     const policyGen = this.policyQueryGeneration;
@@ -216,14 +250,14 @@ export class MachineDataSession {
       IPC_CONSTANTS.ACTION_QUERY_POLICY_STATE,
       policyPayload
     );
-    if (!this.isCurrent(generation)) return;
+    if (!isCurrent()) return;
     if (this.isCurrentPolicyQuery(generation, policyGen) && polRes.success && polRes.data &&
       (!real || hasCurrentRealPolicySummary(polRes.data, this.inventory, targetUserSid))) {
       callbacks.onPolicySummary(polRes.data);
     }
 
     const preRes = await this.send<PreflightSnapshotWithMessage>(IPC_CONSTANTS.ACTION_QUERY_PREFLIGHT);
-    if (!this.isCurrent(generation)) return;
+    if (!isCurrent()) return;
     const preflight = readPreflightSnapshot(preRes);
     callbacks.onPreflight(!real || hasCurrentRealPreflight(preflight, this.inventory) ? preflight : null);
   }

@@ -32,9 +32,12 @@ export interface ReviewDrawerItem {
   desiredEnabled: boolean;
 }
 
+export type AdminPreviewPermission = Pick<AdminPermissionDto, "id" | "name" | "scope" | "compatibility" |
+  "requiresRestart" | "requiresLogoff" | "requiresAppRestart">;
+
 export interface AdminDrawerPreviewState {
   preview: AdminPermissionPreviewDto;
-  permission: AdminPermissionDto | null;
+  permission: AdminPreviewPermission | null;
   elevatedReadUsed?: boolean;
   canWrite?: boolean;
 }
@@ -389,7 +392,7 @@ export function ReviewDrawer({
             </h2>
             <p>
               {mode === "Real"
-                ? "O WinLab gravará um ponto de restauração prévio dos valores do registro. O Windows solicitará confirmação administrativa (UAC)."
+                ? "O WinLab salva os valores anteriores do Registro antes de gravar as políticas. O Windows solicitará confirmação administrativa (UAC)."
                 : "Modo Demonstração ativo: simulação controlada em memória. Nenhuma chave ou conta do Windows real será alterada."}
             </p>
           </div>
@@ -484,7 +487,7 @@ export function ReviewDrawer({
                 </div>
               )}
               <div className="wl-notice-box info">
-                <strong>Ponto de restauração automático:</strong> Antes de gravar qualquer alteração, o motor transacional salva os valores atuais para permitir desfazer em um clique.
+                <strong>Recuperação de políticas:</strong> O histórico permite consultar os valores salvos e revisar a restauração das políticas elegíveis.
               </div>
             </div>
           </section>

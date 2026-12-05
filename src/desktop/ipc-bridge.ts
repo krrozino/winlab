@@ -20,7 +20,6 @@ export function isWebView2Available(): boolean {
 
 interface PendingRequest<T> {
   resolve: (value: IpcResponse<T>) => void;
-  reject: (reason: Error) => void;
   timer: ReturnType<typeof setTimeout>;
 }
 
@@ -33,16 +32,15 @@ export class WebViewIpcBridge implements DesktopIpcTransport {
   public readonly mode = "Native C# Host (WebView2 IPC)";
 
   private readonly timeoutMs: number;
+  private readonly webview: NonNullable<NonNullable<Window["chrome"]>["webview"]> | undefined;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   private readonly pendingRequests = new Map<string, PendingRequest<any>>();
   private isDisposed = false;
 
   constructor(timeoutMs = 10000) {
     this.timeoutMs = timeoutMs;
-
-    if (typeof window !== "undefined" && window.chrome?.webview?.addEventListener) {
-      window.chrome.webview.addEventListener("message", this.handleIncomingMessage);
-    }
+    this.webview = typeof window === "undefined" ? undefined : window.chrome?.webview;
+    this.webview?.addEventListener?.("message", this.handleIncomingMessage);
   }
 
   /**
@@ -59,7 +57,8 @@ export class WebViewIpcBridge implements DesktopIpcTransport {
       };
     }
 
-    if (!isWebView2Available()) {
+    const webview = this.webview;
+    if (typeof webview?.postMessage !== "function") {
       return {
         id: crypto.randomUUID(),
         replyToId: envelope.id || "",
@@ -88,7 +87,7 @@ export class WebViewIpcBridge implements DesktopIpcTransport {
       id: messageId
     };
 
-    return new Promise<IpcResponse<T>>((resolve, reject) => {
+    return new Promise<IpcResponse<T>>((resolve) => {
       const timer = setTimeout(() => {
         if (this.pendingRequests.has(messageId)) {
           this.pendingRequests.delete(messageId);
@@ -102,11 +101,11 @@ export class WebViewIpcBridge implements DesktopIpcTransport {
         }
       }, timeoutMs);
 
-      this.pendingRequests.set(messageId, { resolve, reject, timer });
+      this.pendingRequests.set(messageId, { resolve, timer });
 
       try {
         const rawJson = JSON.stringify(finalEnvelope);
-        window.chrome!.webview!.postMessage(rawJson);
+        webview.postMessage(rawJson);
       } catch (err) {
         clearTimeout(timer);
         this.pendingRequests.delete(messageId);
@@ -155,6 +154,7 @@ export class WebViewIpcBridge implements DesktopIpcTransport {
    * Libera recursos e listeners do canal IPC.
    */
   public dispose(): void {
+    if (this.isDisposed) return;
     this.isDisposed = true;
     for (const [id, pending] of this.pendingRequests.entries()) {
       clearTimeout(pending.timer);
@@ -168,9 +168,7 @@ export class WebViewIpcBridge implements DesktopIpcTransport {
     }
     this.pendingRequests.clear();
 
-    if (typeof window !== "undefined" && window.chrome?.webview?.removeEventListener) {
-      window.chrome.webview.removeEventListener("message", this.handleIncomingMessage);
-    }
+    this.webview?.removeEventListener?.("message", this.handleIncomingMessage);
   }
 }
 

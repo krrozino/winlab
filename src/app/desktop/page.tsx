@@ -36,13 +36,8 @@ interface IpcLogEntry {
 
 export default function DesktopPage() {
   const [isNativeWebView2, setIsNativeWebView2] = useState(false);
-  const transport: DesktopIpcTransport = useMemo(() => {
-    return createDesktopTransport();
-  }, []);
-
-  useEffect(() => {
-    setIsNativeWebView2(isWebView2Available());
-  }, []);
+  const transportRef = useRef<DesktopIpcTransport | null>(null);
+  const ipcSenderRef = useRef<(<T>(action: string, payload?: unknown) => Promise<IpcResponse<T>>) | null>(null);
 
   // Estado do inventário e políticas obtidos via IPC
   const [inventorySnapshot, setInventory] = useState<MachineInventoryDto | null>(null);
@@ -58,6 +53,7 @@ export default function DesktopPage() {
 
   // Modo de operação (Demo vs Real) e Assistente Inicial
   const [mode, setMode] = useState<OperatingMode>("Demo");
+  const [modeEpoch, setModeEpoch] = useState(0);
   const [showWizard, setShowWizard] = useState(false);
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [scanFailure, setScanError] = useState<string | null>(null);
@@ -66,12 +62,13 @@ export default function DesktopPage() {
   const now = useDiagnosticClock(
     inventorySnapshot?.scannedAt, policySnapshot?.observation?.observedAt, preflightSnapshot?.observedAt
   );
-  const inventory = mode === "Demo" || isCurrentRealInventory(inventorySnapshot, now) ? inventorySnapshot : null;
+  const inventory = (mode === "Demo" ? inventorySnapshot?.isMock === true : isCurrentRealInventory(inventorySnapshot, now))
+    ? inventorySnapshot : null;
   const policySummary = mode === "Demo" || hasCurrentRealPolicySummary(policySnapshot, inventory, selectedUserSid, now)
     ? policySnapshot : null;
   const preflightData = mode === "Demo" || hasCurrentRealPreflight(preflightSnapshot, inventory, now)
     ? preflightSnapshot : null;
-  const scanError = scanFailure ?? (inventorySnapshot && !inventory ? "Inventário vencido. Atualize a leitura." : null);
+  const scanError = scanFailure ?? (inventorySnapshot && !inventory ? "Inventário vencido ou incompatível com este modo. Atualize a leitura." : null);
 
   // Aba ativa da interface desktop
   const [activeTab, setActiveTab] = useState<
@@ -81,58 +78,62 @@ export default function DesktopPage() {
   // Log de mensagens IPC
   const [ipcLogs, setIpcLogs] = useState<IpcLogEntry[]>([]);
   const [isProcessing, setIsProcessing] = useState(false);
-  const processingCounter = useMemo(() => createProcessingCounter(setIsProcessing), []);
-
-  // Função central para envio de mensagens IPC tipadas
   const sendIpcMessage = useCallback(async function sendIpcMessage<T>(action: string, payload?: unknown): Promise<IpcResponse<T>> {
-    processingCounter.begin();
-    const start = performance.now();
-    const envelope: IpcEnvelope = {
-      id: crypto.randomUUID(),
-      version: IPC_CONSTANTS.PROTOCOL_VERSION,
-      timestamp: new Date().toISOString(),
-      type: "query",
-      action,
-      payload,
-      securityContext: {
-        callerPid: 4096,
-        isElevated: false,
-        requiresAdmin: false
-      }
+    return ipcSenderRef.current?.<T>(action, payload) ?? {
+      id: "", replyToId: "", success: false, error: "A sessão do WinLab ainda não está disponível."
     };
-
-    try {
-      const response = (await transport.handleRequest<T>(envelope)) as IpcResponse<T>;
-      const durationMs = Math.round(performance.now() - start);
-
-      setIpcLogs((prev) => [
-        {
-          id: envelope.id,
-          timestamp: new Date().toLocaleTimeString(),
-          action,
-          type: envelope.type,
-          success: response.success,
-          error: response.error,
-          durationMs
-        },
-        ...prev.slice(0, 19)
-      ]);
-
-      return response;
-    } finally {
-      processingCounter.end();
-    }
-  }, [transport, processingCounter]);
+  }, []);
 
   // Sessão de dados da máquina: uma instância por ciclo de efeito, de modo que o
   // replay de efeitos (React Strict Mode) recrie a sessão com geração nova.
   const sessionRef = useRef<MachineDataSession | null>(null);
 
   useEffect(() => {
-    const session = new MachineDataSession(sendIpcMessage, {
+    const native = isWebView2Available();
+    const transport = createDesktopTransport();
+    transportRef.current = transport;
+    setIsNativeWebView2(native);
+    setIsProcessing(false);
+    let active = true;
+    const processingCounter = createProcessingCounter((processing) => {
+      if (active) setIsProcessing(processing);
+    });
+    async function send<T>(action: string, payload?: unknown): Promise<IpcResponse<T>> {
+      processingCounter.begin();
+      const start = performance.now();
+      const envelope: IpcEnvelope = {
+        id: crypto.randomUUID(),
+        version: IPC_CONSTANTS.PROTOCOL_VERSION,
+        timestamp: new Date().toISOString(),
+        type: "query",
+        action,
+        payload,
+        securityContext: { callerPid: 4096, isElevated: false, requiresAdmin: false }
+      };
+      try {
+        const response = await transport.handleRequest<T>(envelope);
+        if (active) {
+          setIpcLogs((prev) => [{
+            id: envelope.id,
+            timestamp: new Date().toLocaleTimeString(),
+            action,
+            type: envelope.type,
+            success: response.success,
+            error: response.error,
+            durationMs: Math.round(performance.now() - start)
+          }, ...prev.slice(0, 19)]);
+        }
+        return response;
+      } finally {
+        processingCounter.end();
+      }
+    }
+    ipcSenderRef.current = send;
+    const session = new MachineDataSession(send, {
       onModeChange: (nextMode) => {
         importRequest.current += 1;
         setImportStatus(null);
+        setModeEpoch((epoch) => epoch + 1);
         setMode(nextMode);
       },
       onConnectionState: setConnectionState,
@@ -145,14 +146,16 @@ export default function DesktopPage() {
     });
     sessionRef.current = session;
     // No executável nativo, o computador real é o padrão. No navegador, mantém a demonstração.
-    void (isWebView2Available() ? session.switchMode("Real") : session.loadInitial());
+    void (native ? session.switchMode("Real") : session.loadInitial());
     return () => {
+      active = false;
       session.dispose();
-      if (sessionRef.current === session) {
-        sessionRef.current = null;
-      }
+      transport.dispose?.();
+      sessionRef.current = null;
+      transportRef.current = null;
+      ipcSenderRef.current = null;
     };
-  }, [sendIpcMessage]);
+  }, []);
 
   // Alternância entre Modo Demonstração e Modo Computador Real (Feature 16)
   async function handleToggleMode(targetMode: OperatingMode) {
@@ -173,6 +176,22 @@ export default function DesktopPage() {
     confirmMode: confirmWizardMode,
     send: sendInConfirmedMode
   };
+  const sendDesktopMessage = useCallback(async function sendDesktopMessage<T>(action: string, payload?: unknown): Promise<IpcResponse<T>> {
+    try {
+      return await sendInConfirmedMode<T>(mode, action, payload);
+    } catch (error) {
+      return { id: "", replyToId: "", success: false, error: (error as Error).message };
+    }
+  }, [mode, sendInConfirmedMode]);
+  const refreshDesktop = useCallback(async () => {
+    const session = sessionRef.current;
+    if (!session) return;
+    if (connectionState === "failed") await session.switchMode(mode);
+    else await session.refresh();
+  }, [connectionState, mode]);
+  const selectDesktopUser = useCallback((sid: string | null) => sessionRef.current?.queryPoliciesForUser(sid), []);
+  const queryOfflineProfile = useCallback((sid: string | null) =>
+    sessionRef.current?.queryPoliciesForUser(sid, { allowElevation: true }), []);
 
   // Seleciona um preset
   function selectPreset(id: PresetId) {
@@ -244,7 +263,8 @@ export default function DesktopPage() {
       payload: { command: "powershell.exe -Command Remove-Item C:\\Windows" }
     };
 
-    const res = await transport.handleRequest(maliciousEnvelope);
+    const res = await transportRef.current?.handleRequest(maliciousEnvelope);
+    if (!res) return;
     setIpcLogs((prev) => [
       {
         id: maliciousEnvelope.id,
@@ -270,25 +290,24 @@ export default function DesktopPage() {
     return (
       <DesktopControlCenter
         mode={mode}
+        modeEpoch={modeEpoch}
         native={isNativeWebView2}
         inventory={inventory}
         policySummary={policySummary}
         policyStates={policySummary?.items || null}
         preflightData={preflightData}
         selectedUserSid={selectedUserSid}
-        onSelectUser={(sid) => sessionRef.current?.queryPoliciesForUser(sid)}
-        onQueryOfflineProfile={(sid) =>
-          sessionRef.current?.queryPoliciesForUser(sid, { allowElevation: true })
-        }
+        onSelectUser={selectDesktopUser}
+        onQueryOfflineProfile={queryOfflineProfile}
         config={config}
         setConfig={setConfig}
         scanError={scanError}
         isScanning={isScanning}
         onChangeMode={handleToggleMode}
-        onRefresh={() => handleToggleMode(mode)}
+        onRefresh={refreshDesktop}
         wizardConnection={wizardConnection}
         onAdvanced={() => setShowAdvanced(true)}
-        sendIpc={sendIpcMessage}
+        sendIpc={sendDesktopMessage}
       />
     );
   }
@@ -655,12 +674,18 @@ export default function DesktopPage() {
               </div>
               <button
                 className="secondary"
-                onClick={() => sendIpcMessage(IPC_CONSTANTS.ACTION_QUERY_INVENTORY)}
-                disabled={isProcessing}
+                onClick={() => void refreshDesktop()}
+                disabled={isScanning || connectionState === "connecting"}
               >
                 Atualizar Diagnóstico
               </button>
             </div>
+
+            <p role="status">
+              {inventory
+                ? mode === "Real" ? "Inventário atual confirmado." : "Inventário de demonstração."
+                : isScanning ? "Carregando inventário via IPC…" : "Inventário atual indisponível."}
+            </p>
 
             {inventory ? (
               <div>
@@ -748,9 +773,7 @@ export default function DesktopPage() {
                   </div>
                 </div>
               </div>
-            ) : (
-              <p style={{ color: "var(--muted)" }}>Carregando inventário via IPC...</p>
-            )}
+            ) : null}
           </div>
         </div>
       )}

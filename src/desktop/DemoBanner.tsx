@@ -238,7 +238,9 @@ export function DemoBanner({
           <span style={{ color: hasReadError ? "var(--warning)" : "var(--muted)", fontSize: 12, display: "block", marginTop: 2 }}>
             {hasReadError
               ? "Conexão ao host nativo confirmada, porém a leitura dos dados desta máquina falhou. Nenhum dado real foi obtido ou verificado."
-              : "Dados de hardware, contas locais e aplicativos obtidos diretamente do sistema operacional via IPC nativo."}
+              : computerName
+                ? "Dados de hardware, contas locais e aplicativos obtidos diretamente do sistema operacional via IPC nativo."
+                : "Conexão ao host nativo confirmada. Inventário atual ainda indisponível."}
           </span>
         </div>
       </div>

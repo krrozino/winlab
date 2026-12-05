@@ -91,6 +91,7 @@ function createHarness(sender?: Sender) {
     inventory: null as MachineInventoryDto | null,
     policySummary: null as PolicyStateSummaryDto | null,
     preflight: null as PreflightSnapshotWithMessage | null,
+    selectedUserSid: null as string | null,
     scanError: null as string | null,
     isScanning: false
   };
@@ -127,6 +128,9 @@ function createHarness(sender?: Sender) {
     onScanError: (error) => {
       state.scanError = error;
     },
+    onSelectedUserSidChange: (sid) => {
+      state.selectedUserSid = sid;
+    },
     onScanning: (scanning) => {
       state.isScanning = scanning;
     }
@@ -149,6 +153,66 @@ test("REAL session rejects mock or expired inventory before publishing any machi
     assert.match(state.scanError ?? "", /simulado, vencido ou sem origem/);
     assert.deepEqual(transport.sent, [IPC_CONSTANTS.ACTION_SET_MODE, IPC_CONSTANTS.ACTION_QUERY_INVENTORY]);
   }
+});
+
+test("DEMO → REAL → DEMO clears the selected SID before each acknowledgment and discards delayed network data", async () => {
+  const { state, transport, session } = createHarness();
+  const realSid = "S-1-5-21-2-1101";
+  const demoSid = "S-1-5-21-1-1001";
+  const networkAction = IPC_CONSTANTS.ACTION_QUERY_NETWORK_SHARES;
+
+  async function load(mode: OperatingMode, opening: Promise<unknown>) {
+    const inventory = mockInventory(mode === "Demo");
+    inventory.localUsers[0].sid = mode === "Real" ? realSid : demoSid;
+    transport.respond(IPC_CONSTANTS.ACTION_QUERY_INVENTORY, { success: true, data: inventory });
+    await flush();
+    transport.respond(IPC_CONSTANTS.ACTION_QUERY_POLICY_STATE, { success: false });
+    await flush();
+    transport.respond(IPC_CONSTANTS.ACTION_QUERY_PREFLIGHT, { success: false });
+    await opening;
+  }
+
+  await load("Demo", session.loadInitial());
+  assert.equal(state.selectedUserSid, demoSid);
+  const oldNetwork = session.sendInMode("Demo", networkAction);
+  const discarded = assert.rejects(oldNetwork, /modo selecionado não está confirmado/);
+
+  const real = session.switchMode("Real");
+  assert.equal(state.selectedUserSid, null);
+  assert.equal(session.getSelectedUserSid(), null);
+  transport.respond(IPC_CONSTANTS.ACTION_SET_MODE, { success: true, data: { mode: "Real" } });
+  await flush();
+  await load("Real", real);
+  assert.equal(state.selectedUserSid, realSid);
+
+  const demo = session.switchMode("Demo");
+  assert.equal(state.selectedUserSid, null);
+  transport.respond(IPC_CONSTANTS.ACTION_SET_MODE, { success: true, data: { mode: "Demo" } });
+  await flush();
+  await load("Demo", demo);
+  transport.respond(networkAction, { success: true, data: { isMock: true } });
+  await discarded;
+  assert.equal(state.selectedUserSid, demoSid);
+});
+
+test("refresh within one mode keeps its confirmed SID until the inventory replaces it or fails", async () => {
+  const { state, transport, session } = createHarness();
+  const opening = session.loadInitial();
+  transport.respond(IPC_CONSTANTS.ACTION_QUERY_INVENTORY, { success: true, data: mockInventory(true) });
+  await flush();
+  transport.respond(IPC_CONSTANTS.ACTION_QUERY_POLICY_STATE, { success: false });
+  await flush();
+  transport.respond(IPC_CONSTANTS.ACTION_QUERY_PREFLIGHT, { success: false });
+  await opening;
+
+  const refreshing = session.refresh();
+  assert.equal(state.selectedUserSid, "S-1-5-21-1-1001");
+  transport.respond(IPC_CONSTANTS.ACTION_QUERY_INVENTORY, { success: false, error: "Inventário indisponível" });
+  await refreshing;
+  assert.equal(state.inventory, null);
+  assert.equal(state.selectedUserSid, null);
+  assert.equal(state.scanError, "Inventário indisponível");
+  assert.equal(transport.sent.includes(IPC_CONSTANTS.ACTION_SET_MODE), false);
 });
 
 test("changing the REAL account hides the old policy summary and rejects a response for that account", async () => {

@@ -14,6 +14,8 @@ import { validateAccountsSafety } from "@/lib/validation";
 import { readPreflightSnapshot, type PreflightSnapshotWithMessage } from "./machine-data-session";
 import { hasCurrentRealPreflight, isCurrentRealInventory } from "./diagnostic-provenance";
 import { useDiagnosticClock } from "./use-diagnostic-clock";
+import { getConfirmedBaselineTarget, readBaselineReceipt } from "./baseline-receipt";
+import { getEligibleTargetUsers } from "./policy-state-machine";
 
 export function requestWizardPreflight(
   read: () => Promise<IpcResponse<PreflightSnapshotWithMessage>>,
@@ -75,15 +77,9 @@ export interface WizardModeConnection {
   send<T>(mode: OperatingMode, action: string, payload?: unknown): Promise<IpcResponse<T>>;
 }
 
-export function readWizardBaselineResult(response: IpcResponse<BaselineCreationResultDto>) {
-  const result = response.data;
-  if (response.success !== true || result?.success !== true) {
-    return { error: response.error || result?.message || "Falha ao criar a baseline inicial." };
-  }
-  if (typeof result.transactionId !== "string" || !result.transactionId.trim()) {
-    return { error: "O host não retornou o identificador da baseline." };
-  }
-  return { transactionId: result.transactionId };
+export function readWizardBaselineResult(response: IpcResponse<BaselineCreationResultDto>, mode: OperatingMode = "Demo") {
+  const result = readBaselineReceipt(response, mode);
+  return result.receipt ? { transactionId: result.receipt.transactionId } : { error: result.error };
 }
 
 export interface FirstRunWizardProps {
@@ -133,6 +129,9 @@ export function FirstRunWizard({
     setInventory(null);
     setStudentUser("");
     setAdminUser("");
+    setCreateAccountIfMissing(false);
+    setPreflight(null);
+    setIsConfirmed(false);
     setAccountValidationError(null);
   }
 
@@ -161,7 +160,7 @@ export function FirstRunWizard({
   const [inventoryError, setInventoryError] = useState<string | null>(null);
   const [studentUser, setStudentUser] = useState("");
   const [adminUser, setAdminUser] = useState("");
-  const [createAccountIfMissing, setCreateAccountIfMissing] = useState(true);
+  const [createAccountIfMissing, setCreateAccountIfMissing] = useState(initialMode === "Demo");
   const [accountValidationError, setAccountValidationError] = useState<string | null>(null);
 
   // Step 3 State
@@ -180,9 +179,12 @@ export function FirstRunWizard({
     : null;
   const [isLoadingPreflight, setIsLoadingPreflight] = useState(false);
   const [preflightError, setPreflightError] = useState<string | null>(null);
+  const [preflightAttempt, setPreflightAttempt] = useState(0);
   const [isConfirmed, setIsConfirmed] = useState(initialConfirmed);
   const [isCreatingBaseline, setIsCreatingBaseline] = useState(false);
-  const preflightAllowsBaseline = evaluateBaselineCommitEligibility(true, preflightData?.status).canCommit;
+  const realBaselineTarget = mode === "Real" ? getConfirmedBaselineTarget(inventory?.localUsers, { name: studentUser }) : undefined;
+  const preflightAllowsBaseline = evaluateBaselineCommitEligibility(true, preflightData?.status).canCommit &&
+    (mode === "Demo" || Boolean(realBaselineTarget?.sid));
   const canCommitBaseline = preflightAllowsBaseline && isConfirmed && !isCreatingBaseline;
 
   const sendIpc = useCallback(<T,>(action: string, payload?: unknown) =>
@@ -201,7 +203,10 @@ export function FirstRunWizard({
         if (res.success && res.data && (mode === "Demo" || isCurrentRealInventory(res.data))) {
           setInventory(res.data);
           const users = res.data.localUsers || [];
-          const standardUser = users.find((u) => !u.isAdmin && u.name.toLowerCase() === "aluno") || users.find((u) => !u.isAdmin);
+          const studentCandidates = mode === "Real"
+            ? getEligibleTargetUsers(users).filter((user) => user.privilegeClassification === "StandardUser")
+            : users.filter((user) => !user.isAdmin);
+          const standardUser = studentCandidates.find((user) => user.name.toLowerCase() === "aluno") ?? studentCandidates[0];
           const admin = users.find((u) => u.isAdmin);
           if (standardUser) setStudentUser(standardUser.name);
           if (admin) setAdminUser(admin.name);
@@ -238,7 +243,7 @@ export function FirstRunWizard({
         setIsLoadingPreflight(false);
       }
     );
-  }, [currentStep, mode, modeReady, send, sendIpc]);
+  }, [currentStep, mode, modeReady, preflightAttempt, send, sendIpc]);
 
   // Validation function for Step 2
   function validateStep2(): boolean {
@@ -248,6 +253,10 @@ export function FirstRunWizard({
     const basicCheck = validateAccountsSafety(studentUser, adminUser);
     if (!basicCheck.isValid) {
       setAccountValidationError(basicCheck.error || "Erro na validação de contas.");
+      return false;
+    }
+    if (mode === "Real" && !realBaselineTarget?.sid) {
+      setAccountValidationError("Selecione uma conta existente de Aluno com SID local confirmado no inventário.");
       return false;
     }
 
@@ -287,14 +296,14 @@ export function FirstRunWizard({
     setPreflightError(null);
 
     try {
-      const res = await sendIpc<BaselineCreationResultDto>(IPC_CONSTANTS.ACTION_CREATE_BASELINE, {
-        studentUser,
-        adminUser,
-        presetId: selectedPresetId
-      });
+      const res = await sendIpc<BaselineCreationResultDto>(IPC_CONSTANTS.ACTION_CREATE_BASELINE, mode === "Real" ? {
+        studentUser: realBaselineTarget?.name,
+        adminUser: adminUser.trim(),
+        targetUserSid: realBaselineTarget?.sid
+      } : { studentUser, adminUser, presetId: selectedPresetId });
 
       if (!mounted.current) return;
-      const result = readWizardBaselineResult(res);
+      const result = readWizardBaselineResult(res, mode);
       if (result.error !== undefined) {
         setPreflightError(result.error);
         return;
@@ -315,7 +324,7 @@ export function FirstRunWizard({
           ...selectedConfig,
           studentUser: studentUser.trim(),
           adminUser: adminUser.trim(),
-          createAccounts: createAccountIfMissing
+          createAccounts: mode === "Demo" && createAccountIfMissing
         },
         firstRunState
       });
@@ -601,15 +610,14 @@ export function FirstRunWizard({
                 </div>
               </div>
 
-              {/* Assisted creation checkbox */}
-              <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13, marginBottom: 16, cursor: "pointer" }}>
+              {mode === "Demo" && <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13, marginBottom: 16, cursor: "pointer" }}>
                 <input
                   type="checkbox"
                   checked={createAccountIfMissing}
                   onChange={(e) => setCreateAccountIfMissing(e.target.checked)}
                 />
                 Criar a conta de usuário padrão &apos;{studentUser || "Aluno"}&apos; caso ela ainda não exista nesta máquina
-              </label>
+              </label>}
 
               {/* Validation Error Alert */}
               {accountValidationError && (
@@ -753,19 +761,25 @@ export function FirstRunWizard({
               {(preflightError || (!isLoadingPreflight && modeReady && !preflightData)) && (
                 <div role="alert" style={{ padding: 12, background: "rgba(231,76,60,0.15)", border: "1px solid #e74c3c", borderRadius: 8, marginBottom: 16 }}>
                   <span style={{ color: "#e74c3c", fontSize: 13 }}>
-                    {preflightError || "Diagnóstico pré-voo indisponível. Atualize a leitura ou volte à descoberta."}
+                    {preflightError || "Diagnóstico pré-voo indisponível."}
                   </span>
+                  {!preflightData && <button type="button" className="wl-button secondary" onClick={() => setPreflightAttempt((attempt) => attempt + 1)}>
+                    Repetir pré-voo
+                  </button>}
                 </div>
+              )}
+              {mode === "Real" && preflightData && !realBaselineTarget?.sid && (
+                <p role="alert">Confirme uma conta de Aluno no inventário para capturar a baseline.</p>
               )}
 
               {/* Baseline Snapshot Plan Disclosure */}
               <div style={{ background: "rgba(255,255,255,0.03)", padding: 14, borderRadius: 8, marginBottom: 16 }}>
-                <strong style={{ fontSize: 13, display: "block", marginBottom: 6 }}>Plano de Captura de Baseline Inicial:</strong>
-                <ul style={{ margin: 0, paddingLeft: 20, fontSize: 12, color: "var(--muted)", lineHeight: 1.6 }}>
-                  <li>Registro do Windows: Snapshot seguro gravado em <code style={{ fontSize: 11 }}>C:\ProgramData\WinLab\Backups\Registry-Baseline-*</code></li>
-                  <li>Políticas AppLocker: Exportação do estado pré-existente via XML</li>
-                  <li>Identificador exclusivo de transação UUID v4 registrado no estado do WinLab</li>
-                </ul>
+                <strong style={{ fontSize: 13, display: "block", marginBottom: 6 }}>Baseline inicial</strong>
+                <p style={{ margin: 0, fontSize: 12, color: "var(--muted)" }}>
+                  {mode === "Real"
+                    ? "Captura o estado do catálogo do Registro para a conta de Aluno confirmada. O assistente só conclui após receber o comprovante de gravação."
+                    : "Simula uma captura de baseline."}
+                </p>
               </div>
 
               {/* Confirmation Checkbox */}
