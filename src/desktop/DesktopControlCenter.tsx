@@ -1,12 +1,10 @@
 "use client";
 
-import { useState, useCallback, useEffect, useMemo, useRef } from "react";
+import { useState, useCallback, useEffect, useLayoutEffect, useMemo, useRef } from "react";
 import type { Config, OperatingMode, PresetId } from "@/lib/types";
 import type {
   ApplyTransactionResultDto,
   BaselineCreationResultDto,
-  DesktopIpcTransport,
-  IpcEnvelope,
   IpcResponse,
   LocalUserDto,
   MachineInventoryDto,
@@ -14,9 +12,13 @@ import type {
   PolicyItemDto,
   PolicyStateSummaryDto,
   RollbackResultDto,
+  TransactionStatus,
   UpdateStatusDto
 } from "@/desktop/contracts";
 import { ACCOUNT_PASSWORD_ERROR, hasMatchingAccountCreateCredential } from "./account-create-credential";
+import { getConfirmedAdminUser, getConfirmedBaselineTarget, listConfirmedAdminUsers, readBaselineReceipt, type BaselineReceipt } from "./baseline-receipt";
+import { hasCurrentRealPolicySummary, hasCurrentRealPreflight } from "./diagnostic-provenance";
+import { isRecoveryReviewable, readRecoveryHistory, readRecoveryTransaction, recoveryStatusLabel, type RecoveryTransaction } from "./recovery-history";
 import { IPC_CONSTANTS } from "@/desktop/contracts";
 import type { PreflightSnapshotWithMessage } from "@/desktop/machine-data-session";
 import {
@@ -62,11 +64,13 @@ import { AccountsSectionView } from "@/desktop/AccountsSectionView";
 import {
   ReviewDrawer,
   buildReviewDrawerItems,
-  type AdminDrawerPreviewState
+  type AdminDrawerPreviewState,
+  type AdminPreviewPermission
 } from "@/desktop/ReviewDrawer";
 import { DiagnosticReport } from "@/desktop/DiagnosticReport";
-import { FirstRunWizard } from "@/desktop/FirstRunWizard";
+import { evaluateBaselineCommitEligibility, FirstRunWizard, type WizardModeConnection } from "@/desktop/FirstRunWizard";
 import { presets, getPreset } from "@/lib/presets";
+import { getPolicyDefinition } from "@/lib/policies";
 import { parseConfigJson, serializeConfig } from "@/lib/config-io";
 import {
   DEFAULT_NETWORK_SHARE,
@@ -80,6 +84,7 @@ import {
 
 export interface DesktopControlCenterProps {
   mode: OperatingMode;
+  modeEpoch?: number;
   native: boolean;
   inventory: MachineInventoryDto | null;
   policySummary?: PolicyStateSummaryDto | null;
@@ -95,6 +100,7 @@ export interface DesktopControlCenterProps {
   onChangeMode: (mode: OperatingMode) => void | Promise<void>;
   onRefresh: () => void | Promise<void>;
   onAdvanced?: () => void;
+  wizardConnection?: WizardModeConnection;
   sendIpc: <T>(action: string, payload?: unknown) => Promise<IpcResponse<T>>;
   initialSection?: DesktopSection;
   adminCapabilitiesOverride?: Partial<AdminBackendCapabilities>;
@@ -109,6 +115,7 @@ interface SessionTransactionEntry {
   targetUserName?: string;
   targetUserSid?: string;
   appliedCount: number;
+  policyIds?: string[];
   status: "Committed" | "RolledBack";
   adminPermission?: AdminPermissionDto;
 }
@@ -234,6 +241,7 @@ function invalidateUserScopedAdminPermissions(
 
 export function DesktopControlCenter({
   mode,
+  modeEpoch,
   native,
   inventory,
   policySummary,
@@ -249,6 +257,7 @@ export function DesktopControlCenter({
   onChangeMode,
   onRefresh,
   onAdvanced,
+  wizardConnection,
   sendIpc,
   initialSection = "overview",
   adminCapabilitiesOverride,
@@ -274,10 +283,15 @@ export function DesktopControlCenter({
   const [localSelectedUserSid, setLocalSelectedUserSid] = useState<string | null>(
     externalSelectedUserSid ?? null
   );
-  const [displayPolicies, setDisplayPolicies] = useState<PolicyItemDto[] | null>(policyStates);
+  const [lastDisplayPolicies, setDisplayPolicies] = useState<PolicyItemDto[] | null>(policyStates);
+  const displayPolicies = mode === "Real" ? policyStates : lastDisplayPolicies;
   const [showReviewDrawer, setShowReviewDrawer] = useState(false);
-  const [transactionHistory, setTransactionHistory] = useState<SessionTransactionEntry[]>([]);
-  const [latestBaseline, setLatestBaseline] = useState<BaselineCreationResultDto | null>(null);
+  const [historyByMode, setHistoryByMode] = useState<Record<OperatingMode, SessionTransactionEntry[]>>({ Demo: [], Real: [] });
+  const transactionHistory = historyByMode[mode];
+  const setTransactionHistory = useCallback((update: (history: SessionTransactionEntry[]) => SessionTransactionEntry[]) => {
+    setHistoryByMode((history) => ({ ...history, [mode]: update(history[mode]) }));
+  }, [mode]);
+  const [latestBaseline, setLatestBaseline] = useState<BaselineReceipt | null>(null);
 
   // Pesquisa global, filtros da central de permissoes e ajuda contextual
   const [globalSearch, setGlobalSearch] = useState("");
@@ -320,6 +334,39 @@ export function DesktopControlCenter({
   const [accountName, setAccountName] = useState("");
   const [accountPassword, setAccountPassword] = useState("");
   const [repeatPassword, setRepeatPassword] = useState("");
+  const modeLifetime = useRef<AbortController | null>(null);
+  const modeKey = `${mode}:${modeEpoch ?? 0}`;
+  const previousModeKey = useRef(modeKey);
+
+  useLayoutEffect(() => {
+    const lifetime = new AbortController();
+    modeLifetime.current = lifetime;
+    if (previousModeKey.current !== modeKey) {
+      previousModeKey.current = modeKey;
+      setLocalSelectedUserSid(null);
+      setAccountRole("standard");
+      setAccountName("");
+      setAccountPassword("");
+      setRepeatPassword("");
+      setBusy(false);
+      setFeedback(null);
+      setPendingPolicies({});
+      setExecutionOutcomes({});
+      setDrawerBatchResult(null);
+      setShowReviewDrawer(false);
+      setLatestBaseline(null);
+      setNetworkEnvironment(null);
+      setUpdateStatus(null);
+      setAdminPermPreview(null);
+      setAdminAccountsData(null);
+      setAdminPermissionsData(null);
+      setAdminDiagnosticsData(null);
+    }
+    return () => {
+      lifetime.abort();
+      adminSessionRef.current?.invalidate(null);
+    };
+  }, [modeKey]);
 
   // Rede SMB, canal de atualizacao e perfis locais salvos (sem credenciais)
   const [network, setNetwork] = useState<NetworkSharePlan>(DEFAULT_NETWORK_SHARE);
@@ -330,6 +377,8 @@ export function DesktopControlCenter({
     null
   );
   const [updateStatus, setUpdateStatus] = useState<UpdateStatusDto | null>(null);
+  const [diagnosticsAttempt, setDiagnosticsAttempt] = useState(0);
+  const refreshSystemDiagnostics = () => setDiagnosticsAttempt((attempt) => attempt + 1);
   const [savedProfiles, setSavedProfiles] = useState<SavedPolicyProfile[]>([]);
   const [newProfileName, setNewProfileName] = useState<string>("");
 
@@ -409,6 +458,8 @@ export function DesktopControlCenter({
     externalSelectedUserSid !== undefined ? externalSelectedUserSid : localSelectedUserSid;
   const selectedUserSidRef = useRef<string | null>(selectedUserSid);
   selectedUserSidRef.current = selectedUserSid;
+  const [recoveryBusy, setRecoveryBusy] = useState(false);
+  const recoveryLifetime = useRef<AbortController | null>(null);
 
   useEffect(() => {
     if (nonAdminUsers.length > 0) {
@@ -431,27 +482,26 @@ export function DesktopControlCenter({
   const demoConnected = mode === "Demo" && inventory !== null && !scanError;
   const canOperateAgent = realConnected || demoConnected;
 
-  const refreshSystemDiagnostics = useCallback(async () => {
-    if (!canOperateAgent) {
-      setNetworkEnvironment(null);
-      setUpdateStatus(null);
-      return;
-    }
-    const [updateRes, netRes] = await Promise.all([
+  useEffect(() => {
+    setNetworkEnvironment(null);
+    setUpdateStatus(null);
+    if (!canOperateAgent) return;
+    let active = true;
+    void Promise.allSettled([
       sendIpc<UpdateStatusDto>(IPC_CONSTANTS.ACTION_QUERY_UPDATE_STATUS),
       sendIpc<NetworkShareEnvironmentDto>(IPC_CONSTANTS.ACTION_QUERY_NETWORK_SHARES)
-    ]);
-    if (updateRes.success && updateRes.data) {
-      setUpdateStatus(updateRes.data);
-    }
-    if (netRes.success && netRes.data) {
-      if (mode === "Real" && netRes.data.isMock) {
-        setNetworkEnvironment(null);
-      } else {
-        setNetworkEnvironment(netRes.data);
+    ]).then(([update, network]) => {
+      if (!active) return;
+      if (update.status === "fulfilled" && update.value.success && update.value.data) {
+        setUpdateStatus(update.value.data);
       }
-    }
-  }, [canOperateAgent, mode, sendIpc]);
+      if (network.status === "fulfilled" && network.value.success &&
+          network.value.data?.isMock === (mode === "Demo")) {
+        setNetworkEnvironment(network.value.data);
+      }
+    });
+    return () => { active = false; };
+  }, [canOperateAgent, diagnosticsAttempt, inventory, mode, modeKey, sendIpc]);
 
   const refreshAdminCapabilitiesData = useCallback(async () => {
     const session = adminSessionRef.current;
@@ -489,8 +539,9 @@ export function DesktopControlCenter({
   }, [canOperateAgent, adminCapabilitiesOverride, sendIpc]);
 
   const checkAccountsUnderUac = useCallback(async () => {
+    const lifetime = modeLifetime.current?.signal;
     const result = await adminSessionRef.current?.checkAccountsUnderUac(sendIpc);
-    if (!result) return;
+    if (!result || !lifetime || lifetime.aborted) return;
     if (result.success && result.data?.elevatedRead === true && Array.isArray(result.data.accounts) &&
         Array.isArray(result.data.limitations) && typeof result.data.canWrite === "boolean") {
       setAdminAccountsData(result.data);
@@ -520,13 +571,10 @@ export function DesktopControlCenter({
   );
 
   useEffect(() => {
-    setNetworkEnvironment(null);
-    setUpdateStatus(null);
     setAdminPermPreview(null);
     setAccountPassword("");
     setRepeatPassword("");
     if (canOperateAgent) {
-      void refreshSystemDiagnostics();
       void refreshAdminCapabilitiesData();
     } else {
       adminSessionRef.current?.invalidate(null);
@@ -536,7 +584,7 @@ export function DesktopControlCenter({
       setAdminPermissionsData(null);
       setAdminDiagnosticsData(null);
     }
-  }, [canOperateAgent, mode, refreshSystemDiagnostics, refreshAdminCapabilitiesData]);
+  }, [canOperateAgent, modeKey, refreshAdminCapabilitiesData]);
 
   useEffect(() => {
     if (!canOperateAgent) return;
@@ -809,6 +857,8 @@ export function DesktopControlCenter({
   ]);
 
   const applyPendingChanges = useCallback(async () => {
+    const lifetime = modeLifetime.current?.signal;
+    if (!lifetime || lifetime.aborted) return;
     if (!canOperateAgent) {
       setFeedback({
         tone: "error",
@@ -841,31 +891,62 @@ export function DesktopControlCenter({
         IPC_CONSTANTS.ACTION_APPLY_TRANSACTION,
         validation.request
       );
+      if (lifetime.aborted) return;
+
+      const committed = response.success && response.data?.success ? response.data : null;
+      if (committed) {
+        setPendingPolicies({});
+        setRecoveryHistoryAttempt((attempt) => attempt + 1);
+        setTransactionHistory((prev) => [
+          {
+            transactionId: committed.transactionId,
+            appliedAt: new Date().toISOString(),
+            targetUserName: validation.request?.targetUserName,
+            targetUserSid: validation.request?.targetUserSid,
+            appliedCount: committed.appliedCount,
+            policyIds: validation.request?.policies.map((policy) => policy.policyId),
+            status: "Committed"
+          },
+          ...prev.slice(0, 14)
+        ]);
+      }
 
       let refreshedItems: PolicyItemDto[] | null = null;
       if (onSelectUser) {
-        const selectRes = (await onSelectUser(selectedUserSid ?? null)) as
-          | IpcResponse<PolicyStateSummaryDto>
-          | undefined;
-        if (selectRes && selectRes.success && selectRes.data?.items) {
-          refreshedItems = selectRes.data.items;
-          setDisplayPolicies(selectRes.data.items);
+        try {
+          const selectRes = (await onSelectUser(selectedUserSid ?? null)) as
+            | IpcResponse<PolicyStateSummaryDto>
+            | undefined;
+          if (selectRes?.success && selectRes.data?.items &&
+              (mode === "Demo" || hasCurrentRealPolicySummary(selectRes.data, inventory, selectedUserSid))) {
+            refreshedItems = selectRes.data.items;
+          }
+        } catch {
+          // Try the direct policy query if the session refresh failed.
         }
       }
 
-      if (!refreshedItems) {
-        const refreshed = await sendIpc<PolicyStateSummaryDto>(
-          IPC_CONSTANTS.ACTION_QUERY_POLICY_STATES,
-          selectedUserSid ? { targetUserSid: selectedUserSid } : undefined
-        );
-        if (refreshed.success && refreshed.data?.items) {
-          refreshedItems = refreshed.data.items;
-          setDisplayPolicies(refreshed.data.items);
-        }
-        if (!onSelectUser) {
-          await onRefresh();
+      if (lifetime.aborted) return;
+      if (!refreshedItems && selectedUserSidRef.current === selectedUserSid) {
+        try {
+          const refreshed = await sendIpc<PolicyStateSummaryDto>(
+            IPC_CONSTANTS.ACTION_QUERY_POLICY_STATES,
+            selectedUserSid ? { targetUserSid: selectedUserSid } : undefined
+          );
+          if (refreshed.success && refreshed.data?.items &&
+              (mode === "Demo" || hasCurrentRealPolicySummary(refreshed.data, inventory, selectedUserSid))) {
+            refreshedItems = refreshed.data.items;
+          }
+          if (!onSelectUser) {
+            await onRefresh();
+          }
+        } catch {
+          // The readback can be inconclusive even after the executor committed.
         }
       }
+      if (lifetime.aborted) return;
+      if (selectedUserSidRef.current !== selectedUserSid) refreshedItems = null;
+      if (refreshedItems) setDisplayPolicies(refreshedItems);
 
       const outcomes = derivePostApplyOutcomes({
         requestedItems: validation.request.policies,
@@ -878,21 +959,7 @@ export function DesktopControlCenter({
       const hasFailedOutcome = outcomeValues.some((o) => o.phase === "failed");
       const hasInconclusiveOutcome = outcomeValues.some((o) => o.phase === "inconclusive");
 
-      if (response.success && response.data?.success) {
-        const txData = response.data;
-        setPendingPolicies({});
-        setTransactionHistory((prev) => [
-          {
-            transactionId: txData.transactionId,
-            appliedAt: new Date().toISOString(),
-            targetUserName: validation.request?.targetUserName,
-            targetUserSid: validation.request?.targetUserSid,
-            appliedCount: txData.appliedCount,
-            status: "Committed"
-          },
-          ...prev.slice(0, 14)
-        ]);
-
+      if (committed) {
         const followUp: string[] = [];
         if (validation.requiresRestart) followUp.push("reinicie o computador");
         if (validation.requiresLogoff) followUp.push("encerre e inicie novamente a sessão da conta comum");
@@ -901,12 +968,13 @@ export function DesktopControlCenter({
         const followUpNote =
           followUp.length > 0 ? ` Para concluir o efeito em sessão ativa, ${followUp.join(" e ")}.` : "";
 
-        const summaryMsg = hasInconclusiveOutcome
-          ? `${txData.appliedCount} política(s) processada(s), porém com item(ns) inconclusivo(s) na releitura.${followUpNote}`
-          : `Confirmada: ${txData.appliedCount} política(s) aplicada(s) e verificada(s)${mode === "Demo" ? " em modo de demonstração" : " no Windows"}.${followUpNote}`;
+        const summaryMsg =
+          hasFailedOutcome || hasInconclusiveOutcome
+            ? `${committed.appliedCount} política(s) gravada(s). ${hasFailedOutcome ? "A releitura falhou para um ou mais itens." : "A releitura foi inconclusiva."} A reversão está disponível no histórico desta sessão.${followUpNote}`
+            : `Confirmada: ${committed.appliedCount} política(s) aplicada(s) e verificada(s)${mode === "Demo" ? " em modo de demonstração" : " no Windows"}.${followUpNote}`;
 
         setFeedback({
-          tone: hasInconclusiveOutcome || followUp.length > 0 ? "warning" : "success",
+          tone: hasFailedOutcome ? "error" : hasInconclusiveOutcome || followUp.length > 0 ? "warning" : "success",
           message: summaryMsg
         });
 
@@ -924,7 +992,7 @@ export function DesktopControlCenter({
         const errorMsg =
           response.error ||
           response.data?.message ||
-          "Não foi possível concluir a aplicação. As alterações foram revertidas.";
+          "O executor não confirmou a conclusão da aplicação.";
         setFeedback({ tone: "error", message: errorMsg });
         setDrawerBatchResult({
           hasError: true,
@@ -933,6 +1001,7 @@ export function DesktopControlCenter({
         });
       }
     } catch (error) {
+      if (lifetime.aborted) return;
       const errorMsg =
         error instanceof Error ? error.message : "Erro inesperado ao aplicar alterações.";
       setFeedback({ tone: "error", message: errorMsg });
@@ -942,28 +1011,30 @@ export function DesktopControlCenter({
         message: errorMsg
       });
     } finally {
-      setBusy(false);
+      if (!lifetime.aborted) setBusy(false);
     }
   }, [
     canOperateAgent,
     pendingPolicies,
     displayPolicies,
     selectedUserSid,
-    inventory?.localUsers,
+    inventory,
     sendIpc,
     onSelectUser,
     onRefresh,
-    mode
+    mode,
+    setTransactionHistory
   ]);
 
   const handleSelectAdminIntent = useCallback(
     async (
-      permission: AdminPermissionDto,
+      permission: AdminPreviewPermission,
       intent: AdminPermissionIntent,
       elevatedRead = false,
-      recovery?: Pick<SessionTransactionEntry, "transactionId" | "targetUserSid">
+      recovery?: Pick<SessionTransactionEntry, "transactionId" | "targetUserSid"> & { status?: TransactionStatus }
     ) => {
-      if (!adminCapabilities.permissions || !adminSessionRef.current) return;
+      const lifetime = recovery ? recoveryLifetime.current?.signal : modeLifetime.current?.signal;
+      if ((!adminCapabilities.permissions && !recovery) || !adminSessionRef.current) return;
       const targetSid = recovery ? recovery.targetUserSid : selectedUserSid;
       if (permission.scope === "User" && !isCanonicalLocalWindowsSid(targetSid)) {
         setFeedback({
@@ -974,7 +1045,8 @@ export function DesktopControlCenter({
         return;
       }
 
-      setBusy(true);
+      const setPreviewBusy = recovery ? setRecoveryBusy : setBusy;
+      setPreviewBusy(true);
       setFeedback(null);
       try {
         const previewResult = await adminSessionRef.current.previewPermission(sendIpc, {
@@ -985,14 +1057,21 @@ export function DesktopControlCenter({
           elevatedRead,
           transactionId: recovery?.transactionId
         });
-        if (previewResult.stale) return;
+        if (lifetime?.aborted || previewResult.stale) return;
         const res = previewResult.response;
         if (res.success && res.data) {
+          if (recovery && (res.data.scope !== "User" || res.data.intent !== "Restore" ||
+              res.data.permissionId !== permission.id || res.data.target?.sid !== recovery.targetUserSid ||
+              res.data.transactionId?.toLowerCase() !== recovery.transactionId.toLowerCase())) {
+            setFeedback({ tone: "error", message: "A prévia não confirmou a política, a conta e a transação selecionadas." });
+            return;
+          }
           setAdminPermPreview({
             preview: res.data,
             permission,
             elevatedReadUsed: elevatedRead,
-            canWrite: adminPermissionsData?.canWrite ?? true
+            canWrite: adminPermissionsData?.canWrite ?? true,
+            recoveryStatus: recovery?.status
           });
         } else {
           setFeedback({
@@ -1001,12 +1080,13 @@ export function DesktopControlCenter({
           });
         }
       } catch (error) {
+        if (lifetime?.aborted) return;
         setFeedback({
           tone: "error",
           message: error instanceof Error ? error.message : "Não foi possível gerar a prévia da permissão administrativa."
         });
       } finally {
-        setBusy(false);
+        if (!lifetime?.aborted) setPreviewBusy(false);
       }
     },
     [adminCapabilities.permissions, adminPermissionsData?.canWrite, selectedUserSid, sendIpc]
@@ -1021,13 +1101,17 @@ export function DesktopControlCenter({
       null;
     if (!perm) return;
     await handleSelectAdminIntent(perm, preview.intent, true, preview.transactionId
-      ? { transactionId: preview.transactionId, targetUserSid: preview.target?.sid ?? undefined }
+      ? { transactionId: preview.transactionId, targetUserSid: preview.target?.sid ?? undefined, status: adminPermPreview.recoveryStatus }
       : undefined);
   }, [adminPermPreview, adminPermissionsData, handleSelectAdminIntent]);
 
   const handleConfirmAdminPermPreview = useCallback(async () => {
     if (!adminPermPreview) return;
     const { preview, permission } = adminPermPreview;
+    const isRecovery = mode === "Real" && preview.scope === "User" && preview.intent === "Restore" && Boolean(preview.transactionId);
+    const lifetime = (isRecovery ? recoveryLifetime : modeLifetime).current?.signal;
+    if (!lifetime || lifetime.aborted) return;
+    if (isRecovery && (!realConnected || selectedUserSid !== preview.target?.sid)) return;
     if (!preview.canApply) {
       setFeedback({
         tone: "error",
@@ -1036,10 +1120,25 @@ export function DesktopControlCenter({
       return;
     }
 
-    setBusy(true);
+    const setApplyBusy = isRecovery ? setRecoveryBusy : setBusy;
+    setApplyBusy(true);
     try {
+      if (isRecovery) {
+        const check = await sendIpc(IPC_CONSTANTS.ACTION_QUERY_TRANSACTION_STATUS, { targetUserSid: preview.target?.sid, transactionId: preview.transactionId });
+        if (lifetime.aborted) return;
+        const current = check.success ? readRecoveryTransaction(check.data) : null;
+        if (!current || current.transactionId.toLowerCase() !== preview.transactionId?.toLowerCase() ||
+            !adminPermPreview.recoveryStatus || current.status !== adminPermPreview.recoveryStatus ||
+            !current.policyIds.includes(preview.permissionId)) {
+          setAdminPermPreview(null);
+          setRecoveryHistoryAttempt((attempt) => attempt + 1);
+          setFeedback({ tone: "error", message: check.error || "O estado da transação mudou ou não foi confirmado. Nenhuma restauração foi aplicada; revise o histórico atualizado." });
+          return;
+        }
+      }
       const payload = buildAdminPermissionApplyPayload(preview);
       const res = await sendIpc<AdminPermissionResultDto>(ADMIN_IPC_ACTIONS.PERMISSIONS_APPLY, payload);
+      if (lifetime.aborted) return;
       if (res.success && res.data) {
         const outcomePhase =
           res.data.permission.state.origin === "Inconclusive" ||
@@ -1064,6 +1163,7 @@ export function DesktopControlCenter({
             targetUserName: preview.target?.name,
             targetUserSid: preview.target?.sid ?? undefined,
             appliedCount: 1,
+            policyIds: [appliedPermission.id],
             status: "Committed",
             adminPermission: appliedPermission
           };
@@ -1075,8 +1175,10 @@ export function DesktopControlCenter({
               : entry
           ));
         }
+        setRecoveryHistoryAttempt((attempt) => attempt + 1);
         setAdminPermPreview(null);
         await refreshAdminTarget(selectedUserSid ?? null, false);
+        if (lifetime.aborted) return;
         setFeedback({
           tone: outcomePhase === "inconclusive" ? "warning" : "success",
           message:
@@ -1099,13 +1201,17 @@ export function DesktopControlCenter({
         });
       }
     } finally {
-      setBusy(false);
+      if (!lifetime.aborted) setApplyBusy(false);
     }
-  }, [adminPermPreview, sendIpc, refreshAdminTarget, selectedUserSid]);
+  }, [adminPermPreview, mode, realConnected, sendIpc, refreshAdminTarget, selectedUserSid, setTransactionHistory]);
 
   const handleRollbackTransaction = useCallback(
     async (tx: SessionTransactionEntry) => {
       if (tx.status === "RolledBack") return;
+      if (mode === "Real") {
+        setSection("history");
+        return;
+      }
       if (tx.adminPermission) {
         await handleSelectAdminIntent(tx.adminPermission, "Restore", false, tx);
         return;
@@ -1147,37 +1253,127 @@ export function DesktopControlCenter({
         setBusy(false);
       }
     },
-    [handleSelectAdminIntent, sendIpc, onSelectUser, selectedUserSid, onRefresh]
+    [handleSelectAdminIntent, mode, sendIpc, onSelectUser, selectedUserSid, onRefresh, setTransactionHistory]
   );
 
+  const realBaselineTarget = mode === "Real" && selectedUser?.sid
+    ? getConfirmedBaselineTarget(inventory?.localUsers, selectedUser)
+    : undefined;
+  const recoverySid = realConnected ? realBaselineTarget?.sid : undefined;
+  const visibleSessionHistory = mode === "Real"
+    ? transactionHistory.filter((tx) => Boolean(recoverySid) && tx.targetUserSid === recoverySid)
+    : transactionHistory;
+  useLayoutEffect(() => {
+    const lifetime = new AbortController();
+    recoveryLifetime.current = lifetime;
+    setRecoveryBusy(false);
+    if (mode === "Real") {
+      setLatestBaseline(null);
+      setAdminPermPreview((current) => current?.preview.intent === "Restore" ? null : current);
+    }
+    return () => lifetime.abort();
+  }, [mode, modeKey, recoverySid]);
+  const [recoveryHistoryAttempt, setRecoveryHistoryAttempt] = useState(0);
+  const [recoveryHistory, setRecoveryHistory] = useState<{
+    modeKey: string;
+    sid: string;
+    transactions?: RecoveryTransaction[];
+    error?: string;
+  } | null>(null);
+  const currentRecoveryHistory = recoveryHistory?.sid === recoverySid && recoveryHistory?.modeKey === modeKey ? recoveryHistory : null;
+  useEffect(() => {
+    if (section !== "history" || !recoverySid) return;
+    setRecoveryHistory(null);
+    let active = true;
+    void sendIpc(IPC_CONSTANTS.ACTION_QUERY_RECOVERY_HISTORY, { targetUserSid: recoverySid }).then((response) => {
+      if (!active) return;
+      const transactions = readRecoveryHistory(response);
+      setRecoveryHistory(transactions
+        ? { sid: recoverySid, modeKey, transactions }
+        : { sid: recoverySid, modeKey, error: response.error || "O histórico de recuperação não pôde ser confirmado." });
+    }, () => {
+      if (active) setRecoveryHistory({ sid: recoverySid, modeKey, error: "O histórico de recuperação não pôde ser consultado." });
+    });
+    return () => { active = false; };
+  }, [modeKey, recoveryHistoryAttempt, recoverySid, section, sendIpc]);
+
+  function recoveryPermissions(policyIds: string[] = []): AdminPreviewPermission[] {
+    return [...new Set(policyIds)].flatMap<AdminPreviewPermission>((id) => {
+      const verified = adminPermissionsData?.permissions.find((permission) =>
+        permission.id === id && permission.scope === "User" && permission.mechanism === "Transaction"
+      );
+      if (verified) return [verified];
+      const definition = getPolicyDefinition(id);
+      if (definition?.scope !== "User" || !definition.reversible) return [];
+      return [{
+        id, name: definition.name, scope: definition.scope, compatibility: "Registro por usuário",
+        requiresRestart: definition.rebootRequired, requiresLogoff: definition.requiresLogoff,
+        requiresAppRestart: definition.requiresAppRestart
+      }];
+    });
+  }
+  async function reviewRecovery(transactionId: string, permission: AdminPreviewPermission, listedStatus: TransactionStatus) {
+    const lifetime = recoveryLifetime.current?.signal;
+    if (!lifetime || lifetime.aborted || !recoverySid || recoveryBusy || busy) return;
+    setFeedback(null);
+    setRecoveryBusy(true);
+    try {
+      const response = await sendIpc(IPC_CONSTANTS.ACTION_QUERY_TRANSACTION_STATUS, { targetUserSid: recoverySid, transactionId });
+      if (lifetime.aborted) return;
+      const confirmed = response.success ? readRecoveryTransaction(response.data) : null;
+      if (confirmed?.transactionId.toLowerCase() !== transactionId.toLowerCase() ||
+          !isRecoveryReviewable(confirmed.status) || confirmed.status !== listedStatus || !confirmed.policyIds.includes(permission.id)) {
+        setRecoveryHistoryAttempt((attempt) => attempt + 1);
+        setFeedback({ tone: "error", message: response.error || "O executor não confirmou a transação, o estado listado e a política desta conta. O histórico foi atualizado." });
+        return;
+      }
+      await handleSelectAdminIntent(permission, "Restore", false, { transactionId, targetUserSid: recoverySid, status: confirmed.status });
+    } catch (error) {
+      if (!lifetime.aborted) setFeedback({ tone: "error", message: (error as Error).message });
+    } finally {
+      if (!lifetime.aborted) setRecoveryBusy(false);
+    }
+  }
+  const confirmedBaselineAdmin = mode === "Real" ? getConfirmedAdminUser(inventory?.localUsers, config.adminUser) : undefined;
+  const canCreateBaseline = canOperateAgent && (mode === "Demo" || (
+    !isScanning && Boolean(realBaselineTarget?.sid) && Boolean(confirmedBaselineAdmin) &&
+    hasCurrentRealPreflight(preflightData, inventory) &&
+    evaluateBaselineCommitEligibility(true, preflightData?.status).canCommit
+  ));
+
   const handleCreateBaseline = useCallback(async () => {
-    if (!canOperateAgent) {
+    const lifetime = (mode === "Real" ? recoveryLifetime : modeLifetime).current?.signal;
+    if (!lifetime || lifetime.aborted) return;
+    if (!canCreateBaseline) {
       setFeedback({
         tone: "error",
-        message: "Conecte ao Windows real ou ative o Modo Demonstração para capturar o baseline."
+        message: "Confirme o inventário, o pré-voo, a conta de Aluno e uma conta administradora habilitada antes de capturar a baseline."
       });
       return;
     }
-    setBusy(true);
+    const setBaselineBusy = mode === "Real" ? setRecoveryBusy : setBusy;
+    setBaselineBusy(true);
     setFeedback(null);
     try {
       const res = await sendIpc<BaselineCreationResultDto>(IPC_CONSTANTS.ACTION_CREATE_BASELINE, {
-        studentUser: selectedUser?.name || config.studentUser,
-        adminUser: config.adminUser
+        studentUser: realBaselineTarget?.name || selectedUser?.name || config.studentUser,
+        adminUser: mode === "Real" ? confirmedBaselineAdmin?.name ?? "" : config.adminUser,
+        ...(realBaselineTarget?.sid ? { targetUserSid: realBaselineTarget.sid } : {})
       });
-      if (res.success && res.data?.success) {
-        setLatestBaseline(res.data);
-        setFeedback({ tone: "success", message: res.data.message });
+      if (lifetime.aborted) return;
+      const result = readBaselineReceipt(res, mode);
+      if (result.receipt) {
+        setLatestBaseline(result.receipt);
+        setFeedback({ tone: "success", message: result.receipt.message });
       } else {
-        setFeedback({
-          tone: "error",
-          message: res.error || res.data?.message || "Falha ao criar ponto de restauração inicial."
-        });
+        setFeedback({ tone: "error", message: result.error });
       }
+    } catch (error) {
+      if (!lifetime.aborted) setFeedback({ tone: "error", message: (error as Error).message });
     } finally {
-      setBusy(false);
+      if (!lifetime.aborted) setBaselineBusy(false);
     }
-  }, [canOperateAgent, sendIpc, selectedUser?.name, config.studentUser, config.adminUser]);
+  }, [canCreateBaseline, sendIpc, mode, realBaselineTarget, confirmedBaselineAdmin, selectedUser?.name, config.studentUser, config.adminUser]);
 
   const discardPendingChanges = useCallback(() => {
     setPendingPolicies({});
@@ -1189,6 +1385,8 @@ export function DesktopControlCenter({
   const handleCreateAccount = useCallback(
     async (event: React.FormEvent<HTMLFormElement>) => {
       event.preventDefault();
+      const lifetime = modeLifetime.current?.signal;
+      if (!lifetime || lifetime.aborted) return;
       if (!canOperateAgent || !legacyAccounts) {
         setFeedback({
           tone: "error",
@@ -1217,7 +1415,7 @@ export function DesktopControlCenter({
       setBusy(true);
       setFeedback(null);
       try {
-        const res = await sendIpc<{ name?: string; sid?: string; message?: string }>(
+        const response = sendIpc<{ name?: string; sid?: string; message?: string }>(
           IPC_CONSTANTS.ACTION_CREATE_LOCAL_ACCOUNT,
           {
             name: trimmedName,
@@ -1225,6 +1423,10 @@ export function DesktopControlCenter({
             isAdmin: accountRole === "admin"
           }
         );
+        setAccountPassword("");
+        setRepeatPassword("");
+        const res = await response;
+        if (lifetime.aborted) return;
         if (res.success) {
           setAccountName("");
           setConfig({
@@ -1232,9 +1434,12 @@ export function DesktopControlCenter({
             [accountRole === "admin" ? "adminUser" : "studentUser"]: trimmedName
           });
           await onRefresh();
-          if (accountRole === "standard" && res.data?.sid && onSelectUser) {
-            await onSelectUser(res.data.sid);
+          if (lifetime.aborted) return;
+          const sid = res.data?.sid;
+          if (accountRole === "standard" && sid && isCanonicalLocalWindowsSid(sid) && onSelectUser) {
+            await onSelectUser(sid);
           }
+          if (lifetime.aborted) return;
           setFeedback({
             tone: "success",
             message: res.data?.message || `Conta '${trimmedName}' criada com sucesso.`
@@ -1246,11 +1451,13 @@ export function DesktopControlCenter({
           });
         }
       } catch {
-        setFeedback({ tone: "error", message: "Erro ao criar conta local. Atualize a leitura antes de tentar novamente." });
+        if (!lifetime.aborted) setFeedback({ tone: "error", message: "Erro ao criar conta local. Atualize a leitura antes de tentar novamente." });
       } finally {
-        setAccountPassword("");
-        setRepeatPassword("");
-        setBusy(false);
+        if (!lifetime.aborted) {
+          setAccountPassword("");
+          setRepeatPassword("");
+          setBusy(false);
+        }
       }
     },
     [
@@ -1438,15 +1645,6 @@ export function DesktopControlCenter({
     ).slice(0, 8);
   }, [globalSearch]);
 
-  const wizardTransport: DesktopIpcTransport = useMemo(
-    () => ({
-      isRunning: true,
-      mode: mode === "Real" ? "Native IPC" : "Demo IPC",
-      handleRequest: <T,>(envelope: IpcEnvelope) => sendIpc<T>(envelope.action, envelope.payload)
-    }),
-    [mode, sendIpc]
-  );
-
   const sectionMeta =
     DESKTOP_NAVIGATION_ITEMS.find((item) => item.id === section) ?? DESKTOP_NAVIGATION_ITEMS[0];
   const helpContent = SECTION_HELP_CONTENT[section];
@@ -1478,7 +1676,7 @@ export function DesktopControlCenter({
     ? adminTransactionPerms.length
     : displayPolicies?.length ?? 0;
   const systemDisk = inventory?.disks?.[0] ?? null;
-  const latestCommittedTx = transactionHistory.find((t) => t.status === "Committed") ?? null;
+  const latestCommittedTx = visibleSessionHistory.find((t) => t.status === "Committed") ?? null;
 
   const normalizedInvSearch = inventorySearch.trim().toLowerCase();
   const filteredInstalledApps = (inventory?.installedApps ?? []).filter(
@@ -1527,8 +1725,8 @@ export function DesktopControlCenter({
               {item.id === "permissions" && pendingCount > 0 && (
                 <span className="wl-nav-badge">{pendingCount}</span>
               )}
-              {item.id === "history" && transactionHistory.length > 0 && (
-                <span className="wl-nav-badge neutral">{transactionHistory.length}</span>
+              {item.id === "history" && visibleSessionHistory.length > 0 && (
+                <span className="wl-nav-badge neutral">{visibleSessionHistory.length}</span>
               )}
             </button>
           ))}
@@ -1539,8 +1737,9 @@ export function DesktopControlCenter({
             type="button"
             className="wl-button secondary"
             onClick={async () => {
+              const lifetime = modeLifetime.current?.signal;
               await onRefresh();
-              await Promise.all([refreshAdminCapabilitiesData(), refreshSystemDiagnostics()]);
+              if (lifetime && !lifetime.aborted) await refreshAdminCapabilitiesData();
             }}
             disabled={isScanning || busy}
           >
@@ -1556,7 +1755,7 @@ export function DesktopControlCenter({
               ? `Conectado a ${inventory?.computerName}`
               : mode === "Demo"
                 ? "Ambiente de Demonstração"
-                : "Prévia sem agente nativo"}
+                : "Inventário real indisponível"}
           </small>
         </div>
       </aside>
@@ -1565,7 +1764,7 @@ export function DesktopControlCenter({
         <header className="wl-header">
           <div className="wl-header-title">
             <span className="wl-overline">
-              WINLAB DESKTOP · {realConnected ? "COMPUTADOR REAL" : "MODO DEMONSTRAÇÃO"}
+              WINLAB DESKTOP · {mode === "Real" ? "COMPUTADOR REAL" : "MODO DEMONSTRAÇÃO"}
             </span>
             <h1>{sectionMeta.label}</h1>
           </div>
@@ -1711,7 +1910,7 @@ export function DesktopControlCenter({
                   onClick={() => void handleRollbackTransaction(latestCommittedTx)}
                   disabled={busy}
                 >
-                  Desfazer última aplicação
+                  {mode === "Real" ? "Revisar recuperação" : "Desfazer última aplicação"}
                 </button>
               )}
               <button
@@ -1772,19 +1971,15 @@ export function DesktopControlCenter({
           </div>
         )}
 
-        {showWizardModal && (
+        {showWizardModal && wizardConnection && (
           <FirstRunWizard
-            transport={wizardTransport}
+            connection={wizardConnection}
             isWebView2Available={native}
             initialMode={mode}
-            onComplete={({ mode: newMode, config: newConfig }) => {
+            onComplete={({ config: newConfig }) => {
               setConfig(newConfig);
               setShowWizardModal(false);
-              if (newMode !== mode) {
-                void onChangeMode(newMode);
-              } else {
-                void onRefresh();
-              }
+              void onRefresh();
             }}
             onCancel={() => setShowWizardModal(false)}
           />
@@ -1820,7 +2015,7 @@ export function DesktopControlCenter({
                     onClick={() => void handleRollbackTransaction(latestCommittedTx)}
                     disabled={busy}
                   >
-                    Desfazer última aplicação
+                    {mode === "Real" ? "Revisar recuperação" : "Desfazer última aplicação"}
                   </button>
                 )}
               </div>
@@ -1937,7 +2132,7 @@ export function DesktopControlCenter({
                 </button>
                 <button type="button" onClick={() => setSection("history")}>
                   <strong>Histórico e recuperação</strong>
-                  <span>Criar ponto de restauração (Baseline) e desfazer alterações</span>
+                  <span>Capturar a baseline do catálogo e desfazer aplicações registradas</span>
                 </button>
                 <button type="button" onClick={() => setSection("diagnostics")}>
                   <strong>Relatório de diagnóstico</strong>
@@ -1952,7 +2147,7 @@ export function DesktopControlCenter({
         {section === "accounts" && (
           <div className="wl-page-enter" key="page-accounts">
             <AccountsSectionView
-              key={mode}
+              key={modeKey}
               localUsers={inventory?.localUsers}
               legacyAccounts={legacyAccounts}
               adminAccountsError={adminAccountsError}
@@ -1977,8 +2172,9 @@ export function DesktopControlCenter({
               onRepeatPasswordChange={setRepeatPassword}
               onCreateLegacyAccount={handleCreateAccount}
               onRefreshAccounts={async () => {
+                const lifetime = modeLifetime.current?.signal;
                 await onRefresh();
-                await refreshAdminCapabilitiesData();
+                if (lifetime && !lifetime.aborted) await refreshAdminCapabilitiesData();
               }}
               onCheckAccountsUnderUac={checkAccountsUnderUac}
               onNotify={setFeedback}
@@ -2038,6 +2234,7 @@ export function DesktopControlCenter({
                   type="button"
                   className="wl-button secondary"
                   onClick={() => setShowWizardModal(true)}
+                  disabled={!wizardConnection}
                 >
                   Abrir Assistente Inicial
                 </button>
@@ -2545,7 +2742,7 @@ export function DesktopControlCenter({
                 inventory={inventory}
                 policySummary={
                   policySummary ??
-                  (displayPolicies
+                  (mode === "Demo" && displayPolicies
                     ? {
                         totalPolicies: displayPolicies.length,
                         appliedCount: appliedPoliciesCount,
@@ -2565,6 +2762,7 @@ export function DesktopControlCenter({
                     : null)
                 }
                 preflightData={preflightData ?? null}
+                targetUserSid={selectedUserSid}
                 isScanning={isScanning}
                 scanError={scanError}
               />
@@ -2629,50 +2827,93 @@ export function DesktopControlCenter({
             <div className="wl-card">
               <div className="wl-card-title">
                 <div>
-                  <h2>Ponto de restauração manual (Baseline)</h2>
+                  <h2>Baseline do catálogo</h2>
                   <p>
-                    Captura o estado prévio do registro e das políticas AppLocker em <code>C:\ProgramData\WinLab\Backups</code>.
+                    {mode === "Real" ? "Captura o estado do catálogo do Registro para a conta de Aluno confirmada." : "Simula uma captura de baseline."}
                   </p>
                 </div>
                 <button
                   type="button"
                   className="wl-button primary"
                   onClick={() => void handleCreateBaseline()}
-                  disabled={busy || !canOperateAgent}
+                  disabled={busy || recoveryBusy || !canCreateBaseline}
                 >
-                  {busy ? "Gravando..." : "Criar ponto de base (Baseline)"}
+                  {busy || recoveryBusy ? "Ocupado…" : "Capturar baseline"}
                 </button>
               </div>
+              {mode === "Real" && (
+                <div className="wl-field">
+                  <label htmlFor="baseline-admin-select">Conta administradora confirmada</label>
+                  <select
+                    id="baseline-admin-select"
+                    value={confirmedBaselineAdmin?.name ?? ""}
+                    disabled={busy || recoveryBusy}
+                    onChange={(event) => setConfig({ ...config, adminUser: event.target.value })}
+                  >
+                    <option value="" disabled>Selecione uma conta administradora habilitada</option>
+                    {listConfirmedAdminUsers(inventory?.localUsers).map((user) => (
+                      <option key={user.sid} value={user.name}>{user.name}</option>
+                    ))}
+                  </select>
+                </div>
+              )}
               {latestBaseline ? (
                 <div className="wl-notice-box info">
-                  <strong>Baseline registrado ({latestBaseline.transactionId.slice(0, 8)}):</strong>{" "}
-                  Registro em <code>{latestBaseline.registryBaselinePath}</code> · AppLocker em{" "}
-                  <code>{latestBaseline.appLockerBaselinePath}</code>
+                  <strong>Baseline registrada ({latestBaseline.transactionId.slice(0, 8)})</strong>
+                  {latestBaseline.registryEntryCount !== undefined && ` · ${latestBaseline.registryEntryCount} entrada(s) do Registro`}
                 </div>
               ) : (
                 <p className="wl-muted">
-                  Toda aplicação de política também grava automaticamente um snapshot de reversão antes da primeira escrita.
+                  {mode === "Real" && !canCreateBaseline
+                    ? "É preciso confirmar o inventário, a conta de Aluno, uma conta administradora habilitada e o pré-voo."
+                    : "As aplicações registradas têm opções de reversão no histórico da sessão."}
                 </p>
               )}
             </div>
 
+            {mode === "Real" && <div className="wl-card">
+              <div className="wl-card-title">
+                <div>
+                  <h2>Histórico recuperável no Windows</h2>
+                  <p>{recoverySid ? `Conta ${realBaselineTarget?.name}` : "Selecione uma conta de Aluno confirmada."}</p>
+                </div>
+                {recoverySid && <button className="wl-button secondary" type="button" onClick={() => setRecoveryHistoryAttempt((attempt) => attempt + 1)}>
+                  Atualizar histórico
+                </button>}
+              </div>
+              {recoverySid && !currentRecoveryHistory && <p role="status">Consultando histórico…</p>}
+              {currentRecoveryHistory?.error && <p role="alert">{currentRecoveryHistory.error}</p>}
+              {currentRecoveryHistory?.transactions?.length === 0 && <p>Nenhuma transação recuperável encontrada para esta conta.</p>}
+              {currentRecoveryHistory?.transactions?.map((tx) => (
+                <div className="wl-tx-item" key={tx.transactionId}>
+                  <div>
+                    <strong>{tx.policyIds.length} política(s) · ID {tx.transactionId.slice(0, 8)}</strong>
+                    <small>{new Date(tx.createdAt).toLocaleString()} · {recoveryStatusLabel(tx.status)}</small>
+                  </div>
+                  {isRecoveryReviewable(tx.status) && recoveryPermissions(tx.policyIds).map((permission) => (
+                    <button key={permission.id} type="button" className="wl-button secondary" disabled={busy || recoveryBusy}
+                      onClick={() => void reviewRecovery(tx.transactionId, permission, tx.status)}>
+                      Revisar restauração de {permission.name}
+                    </button>
+                  ))}
+                </div>
+              ))}
+            </div>}
+
             <div className="wl-card">
               <div className="wl-card-title">
                 <div>
-                  <h2>Histórico de transações desta sessão e reversão (Rollback)</h2>
+                  <h2>Aplicações desta sessão</h2>
                   <p>
-                    Permite desfazer alterações confirmadas restaurando exatamente os valores anteriores gravados no snapshot.
+                    {mode === "Real" ? "A recuperação de políticas por usuário exige confirmação do executor e uma prévia." : "As aplicações simuladas podem ser revertidas nesta sessão."}
                   </p>
                 </div>
-                <span className="wl-status-badge neutral">
-                  Histórico entre reinícios: Indisponível na UI atual
-                </span>
               </div>
-              {transactionHistory.length === 0 ? (
+              {visibleSessionHistory.length === 0 ? (
                 <p className="wl-muted">Nenhuma aplicação registrada nesta sessão ainda.</p>
               ) : (
                 <div className="wl-tx-list">
-                  {transactionHistory.map((tx) => (
+                  {visibleSessionHistory.map((tx) => (
                     <div key={tx.transactionId} className="wl-tx-item">
                       <div>
                         <strong>
@@ -2689,9 +2930,9 @@ export function DesktopControlCenter({
                             tx.status === "Committed" ? "active" : "inactive"
                           }`}
                         >
-                          {tx.status === "Committed" ? "Aplicada" : "Revertida"}
+                          {tx.status === "Committed" ? "Gravada" : "Revertida"}
                         </span>
-                        {tx.status === "Committed" && (
+                        {mode === "Demo" && tx.status === "Committed" && (
                           <button
                             type="button"
                             className="wl-button secondary"
@@ -2701,6 +2942,14 @@ export function DesktopControlCenter({
                             {tx.adminPermission ? "Revisar restauração" : "Desfazer"}
                           </button>
                         )}
+                        {mode === "Real" && tx.status === "Committed" && recoverySid && tx.targetUserSid === recoverySid &&
+                          !currentRecoveryHistory?.transactions?.some((item) => item.transactionId.toLowerCase() === tx.transactionId.toLowerCase()) &&
+                          recoveryPermissions(tx.policyIds).map((permission) => (
+                            <button key={permission.id} type="button" className="wl-button secondary" disabled={busy || recoveryBusy}
+                              onClick={() => void reviewRecovery(tx.transactionId, permission, "Committed")}>
+                              Revisar restauração de {permission.name}
+                            </button>
+                          ))}
                       </div>
                     </div>
                   ))}
@@ -2765,7 +3014,7 @@ export function DesktopControlCenter({
                 </div>
               ) : (
                 <p className="wl-muted">
-                  WinLab Desktop v0.9.3 (Candidato de homologação).
+                  WinLab Desktop v0.9.4 (Candidato de homologação).
                 </p>
               )}
             </div>
@@ -2819,6 +3068,7 @@ export function DesktopControlCenter({
                   type="button"
                   className="wl-button secondary"
                   onClick={() => setShowWizardModal(true)}
+                  disabled={!wizardConnection}
                 >
                   Assistente Inicial
                 </button>
@@ -2888,7 +3138,7 @@ export function DesktopControlCenter({
         <ReviewDrawer
           open={showReviewDrawer || Boolean(adminPermPreview)}
           mode={mode}
-          busy={busy}
+          busy={busy || recoveryBusy}
           items={reviewDrawerItems}
           selectedUser={selectedUser}
           validationError={transactionValidation && !transactionValidation.valid ? transactionValidation.error ?? "Seleção inválida." : null}

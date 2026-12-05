@@ -27,6 +27,7 @@ export const IPC_CONSTANTS = {
   ACTION_APPLY_TRANSACTION: "policy.apply_transaction",
   ACTION_ROLLBACK_TRANSACTION: "policy.rollback_transaction",
   ACTION_QUERY_TRANSACTION_STATUS: "policy.query_status",
+  ACTION_QUERY_RECOVERY_HISTORY: "policy.query_recovery_history",
   ACTION_EXPANSION_QUERY: "policy.expansion_query",
   ACTION_EXPANSION_PREVIEW: "policy.expansion_preview",
   ACTION_EXPANSION_APPLY: "policy.expansion_apply",
@@ -62,6 +63,7 @@ export const ALLOWED_IPC_ACTIONS: readonly string[] = [
   IPC_CONSTANTS.ACTION_APPLY_TRANSACTION,
   IPC_CONSTANTS.ACTION_ROLLBACK_TRANSACTION,
   IPC_CONSTANTS.ACTION_QUERY_TRANSACTION_STATUS,
+  IPC_CONSTANTS.ACTION_QUERY_RECOVERY_HISTORY,
   IPC_CONSTANTS.ACTION_EXPANSION_QUERY,
   IPC_CONSTANTS.ACTION_EXPANSION_PREVIEW,
   IPC_CONSTANTS.ACTION_EXPANSION_APPLY,
@@ -198,8 +200,10 @@ export interface NetworkShareEnvironmentDto {
 export interface BaselineCreationResultDto {
   transactionId: string;
   timestamp: string;
-  registryBaselinePath: string;
-  appLockerBaselinePath: string;
+  registryBaselinePath?: string;
+  appLockerBaselinePath?: string;
+  captureScope?: string;
+  registryEntryCount?: number;
   success: boolean;
   message: string;
 }
@@ -268,6 +272,12 @@ export interface PolicyStateSummaryDto {
   notConfiguredCount: number;
   pendingCount: number;
   items: PolicyItemDto[];
+  observation?: {
+    computerName: string;
+    targetUserSid: string | null;
+    observedAt: string;
+    source: string;
+  } | null;
 }
 
 // Transaction Engine DTOs (Milestone 3)
@@ -380,6 +390,7 @@ export interface DesktopIpcTransport {
   readonly isRunning: boolean;
   readonly mode: string;
   handleRequest<T = unknown>(envelope: IpcEnvelope): Promise<IpcResponse<T>>;
+  dispose?(): void;
 }
 
 export type AdminAccountRole = "Student" | "Superadmin" | "Recovery" | "Unmanaged";

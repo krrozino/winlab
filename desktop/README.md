@@ -36,6 +36,7 @@ dotnet build WinLab.sln -c Release
 dotnet test WinLab.sln -c Release
 ```
 
+O teste da solução usa fixtures. A suíte de leitura nativa tem uma entrada separada e exige uma VM autorizada. [Isolamento dos testes nativos](../docs/native-test-isolation.md)
 
 ### Criação de contas locais no piloto 0.9.3
 

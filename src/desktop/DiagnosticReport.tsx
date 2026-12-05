@@ -1,10 +1,10 @@
 "use client";
 
-import React, { useMemo, useState } from "react";
+import React, { useState } from "react";
+import { downloadBlob } from "@/lib/web-download";
 import { MachineInventoryDto, PolicyStateSummaryDto } from "./contracts";
 import {
   buildDiagnosticReport,
-  canExportDiagnosticReport,
   diagnosticReportFileName,
   PreflightSnapshot,
   serializeDiagnosticReport
@@ -15,6 +15,7 @@ export interface DiagnosticReportProps {
   inventory: MachineInventoryDto | null;
   policySummary: PolicyStateSummaryDto | null;
   preflightData: PreflightSnapshot | null;
+  targetUserSid?: string | null;
   isScanning?: boolean;
   scanError?: string | null;
 }
@@ -70,38 +71,30 @@ export function DiagnosticReport({
   inventory,
   policySummary,
   preflightData,
+  targetUserSid = null,
   isScanning = false,
   scanError = null
 }: DiagnosticReportProps) {
-  const [feedback, setFeedback] = useState<{ tone: "success" | "danger"; message: string } | null>(null);
+  const [feedback, setFeedback] = useState<{ tone: "neutral" | "danger"; message: string } | null>(null);
 
-  const { report, isComplete } = useMemo(
-    () => buildDiagnosticReport({ mode, generatedAt: new Date().toISOString(), inventory, policySummary, preflight: preflightData }),
-    [mode, inventory, policySummary, preflightData]
-  );
+  const reportInput = { mode, inventory, policySummary, preflight: preflightData, targetUserSid };
+  const { report, isComplete } = buildDiagnosticReport({ ...reportInput, generatedAt: new Date().toISOString() });
   const hasAnyData = report.system !== null || report.policySummary !== null || report.preflight !== null;
   const hasOriginConflict = report.originIntegrity !== "CONSISTENT";
   const canExport = isComplete && !hasOriginConflict && !isScanning && !scanError;
 
   function handleExport() {
-    if (!report || !canExportDiagnosticReport(report)) {
+    const current = buildDiagnosticReport({ ...reportInput, generatedAt: new Date().toISOString() });
+    if (!canExport || !current.isComplete) {
       setFeedback({ tone: "danger", message: "Exportação indisponível: dados insuficientes ou consulta em andamento." });
       return;
     }
     try {
-      const json = serializeDiagnosticReport(report);
-      const blob = new Blob([json], { type: "application/json" });
-      const url = URL.createObjectURL(blob);
-      const anchor = document.createElement("a");
-      anchor.href = url;
-      anchor.download = diagnosticReportFileName(report);
-      document.body.appendChild(anchor);
-      anchor.click();
-      anchor.remove();
-      URL.revokeObjectURL(url);
-      setFeedback({ tone: "success", message: `Relatório exportado: ${diagnosticReportFileName(report)}` });
-    } catch (err) {
-      setFeedback({ tone: "danger", message: `Falha ao exportar o relatório: ${(err as Error).message}` });
+      const fileName = diagnosticReportFileName(current.report);
+      downloadBlob(fileName, new Blob([serializeDiagnosticReport(current.report)], { type: "application/json" }));
+      setFeedback({ tone: "neutral", message: `Download solicitado: ${fileName}. Confira os downloads do navegador.` });
+    } catch {
+      setFeedback({ tone: "danger", message: "Não foi possível solicitar o download do relatório." });
     }
   }
 
@@ -134,6 +127,8 @@ export function DiagnosticReport({
           >
             DADOS INCONSISTENTES — ORIGEM NÃO CONFIÁVEL
           </span>
+        ) : mode === "Real" && (!report.system || scanError) ? (
+          <span role="status">MODO REAL — DIAGNÓSTICO INDISPONÍVEL</span>
         ) : (
           <span
             role="status"
@@ -248,6 +243,12 @@ export function DiagnosticReport({
               <MetricRow label="Aplicadas" value={String(report.policySummary.applied)} />
               <MetricRow label="Não configuradas" value={String(report.policySummary.notConfigured)} />
               <MetricRow label="Pendentes de ação" value={String(report.policySummary.pendingAction)} />
+              {report.policySummary.groupPolicy && (
+                <>
+                  <MetricRow label="Sem verificação local conclusiva" value={String(report.policySummary.unverified)} />
+                  <MetricRow label="Políticas de grupo (GPO)" value="Indisponíveis nesta leitura local" unavailable />
+                </>
+              )}
             </>
           ) : (
             <MetricRow label="Políticas" value="Indisponível" unavailable />
@@ -272,6 +273,9 @@ export function DiagnosticReport({
               <MetricRow label="PASS" value={String(report.preflight.pass)} />
               <MetricRow label="WARN" value={String(report.preflight.warn)} />
               <MetricRow label="BLOCK" value={String(report.preflight.block)} />
+              {report.preflight.observedAt && (
+                <MetricRow label="Inventário local consultado em UTC" value={report.preflight.observedAt} />
+              )}
             </>
           ) : (
             <MetricRow label="Preflight" value="Indisponível" unavailable />
@@ -309,7 +313,7 @@ export function DiagnosticReport({
           </small>
         ) : null}
         <span role="status" aria-live="polite" style={{ fontSize: 12 }}>
-          {feedback ? <strong style={{ color: feedback.tone === "success" ? "var(--success)" : "var(--danger)" }}>{feedback.message}</strong> : null}
+          {feedback ? <strong style={{ color: feedback.tone === "neutral" ? "var(--muted)" : "var(--danger)" }}>{feedback.message}</strong> : null}
         </span>
       </div>
     </div>

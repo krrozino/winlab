@@ -29,6 +29,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Compile Include="..\NativeTestAdmission.cs" Link="NativeTestAdmission.cs" />
     <Compile Include="..\..\src\WinLab.Desktop\Services\ElevatedExecutorClient.cs" Link="Linked\ElevatedExecutorClient.cs" />
     <Compile Include="..\..\src\WinLab.Desktop\Services\RealAgentService.cs" Link="Linked\RealAgentService.cs" />
     <Compile Include="..\..\src\WinLab.Desktop\Services\DispatcherAgentService.cs" Link="Linked\DispatcherAgentService.cs" />

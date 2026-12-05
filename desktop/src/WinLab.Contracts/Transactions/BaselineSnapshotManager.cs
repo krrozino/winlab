@@ -19,7 +19,8 @@ namespace WinLab.Contracts.Transactions
 
         public (BaselineSnapshotDto Snapshot, List<RollbackStepDto> RollbackPlan) CaptureBaseline(
             IEnumerable<IPolicyHandler> policies,
-            string? targetUserSid)
+            string? targetUserSid,
+            bool requireComplete = false)
         {
             var snapshot = new BaselineSnapshotDto
             {
@@ -43,6 +44,11 @@ namespace WinLab.Contracts.Transactions
                         throw new InvalidOperationException(
                             hiveScope?.ErrorMessage ?? $"Hive do usuário '{targetUserSid}' indisponível para captura de baseline.");
                     }
+
+                    if (requireComplete && (!string.Equals(hiveScope.UserSid, targetUserSid, StringComparison.OrdinalIgnoreCase)
+                        || string.IsNullOrWhiteSpace(hiveScope.RootPath)
+                        || hiveScope.RootPath.Equals("Software", StringComparison.OrdinalIgnoreCase)))
+                        throw new InvalidOperationException("O perfil lido não corresponde ao escopo da captura.");
                 }
 
                 foreach (var policy in policyList)
@@ -86,6 +92,10 @@ namespace WinLab.Contracts.Transactions
                             browserPolicy.EdgeValueName);
                         snapshot.Entries.Add(edgeEntry);
                         rollbackSteps.Add(CreateRollbackStep(edgeEntry));
+                    }
+                    else if (requireComplete)
+                    {
+                        throw new InvalidOperationException("O catálogo contém uma política sem captura de recuperação suportada.");
                     }
                 }
             }
@@ -152,6 +162,8 @@ namespace WinLab.Contracts.Transactions
             }
 
             var val = CloneSnapshotValue(_registry.GetValue(hive, subKey, valueName));
+            if (!MatchesKind(val, valKind.Value))
+                throw new InvalidOperationException("O registro não retornou um valor completo e compatível com o tipo da captura.");
 
             return new RegistryValueSnapshotDto
             {
@@ -166,6 +178,16 @@ namespace WinLab.Contracts.Transactions
                 OriginalValue = val
             };
         }
+
+        private static bool MatchesKind(object? value, RegistryValueType kind) => kind switch
+        {
+            RegistryValueType.DWord => value is int or uint,
+            RegistryValueType.QWord => value is long or ulong,
+            RegistryValueType.String or RegistryValueType.ExpandString => value is string,
+            RegistryValueType.Binary => value is byte[],
+            RegistryValueType.MultiString => value is string[],
+            _ => false
+        };
 
         private static object? CloneSnapshotValue(object? value)
         {

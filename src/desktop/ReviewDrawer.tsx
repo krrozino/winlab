@@ -2,7 +2,8 @@
 
 import { useEffect, useRef } from "react";
 import type { OperatingMode } from "@/lib/types";
-import type { LocalUserDto } from "./contracts";
+import type { LocalUserDto, TransactionStatus } from "./contracts";
+import { recoveryStatusLabel, recoveryStatusNotice } from "./recovery-history";
 import type {
   AdminPermissionDto,
   AdminPermissionPreviewDto
@@ -32,11 +33,15 @@ export interface ReviewDrawerItem {
   desiredEnabled: boolean;
 }
 
+export type AdminPreviewPermission = Pick<AdminPermissionDto, "id" | "name" | "scope" | "compatibility" |
+  "requiresRestart" | "requiresLogoff" | "requiresAppRestart">;
+
 export interface AdminDrawerPreviewState {
   preview: AdminPermissionPreviewDto;
-  permission: AdminPermissionDto | null;
+  permission: AdminPreviewPermission | null;
   elevatedReadUsed?: boolean;
   canWrite?: boolean;
+  recoveryStatus?: TransactionStatus;
 }
 
 export interface ReviewDrawerProps {
@@ -195,6 +200,13 @@ export function ReviewDrawer({
           </div>
 
           <div className="wl-drawer-body">
+            {adminPreview.recoveryStatus && preview.transactionId && (
+              <div className="wl-notice-box info" role="status">
+                <strong>Restauração vinculada · {preview.target?.name ?? "conta"} · transação {preview.transactionId.slice(0, 8)}</strong>
+                <p>Política: {permission?.name ?? preview.permissionId}. Estado confirmado pelo executor: {recoveryStatusLabel(adminPreview.recoveryStatus)}.</p>
+                {recoveryStatusNotice(adminPreview.recoveryStatus) && <p>{recoveryStatusNotice(adminPreview.recoveryStatus)}</p>}
+              </div>
+            )}
             {busy && (
               <div className="wl-feedback warning" role="status" aria-live="polite">
                 <div>
@@ -389,7 +401,7 @@ export function ReviewDrawer({
             </h2>
             <p>
               {mode === "Real"
-                ? "O WinLab gravará um ponto de restauração prévio dos valores do registro. O Windows solicitará confirmação administrativa (UAC)."
+                ? "O WinLab salva os valores anteriores do Registro antes de gravar as políticas. O Windows solicitará confirmação administrativa (UAC)."
                 : "Modo Demonstração ativo: simulação controlada em memória. Nenhuma chave ou conta do Windows real será alterada."}
             </p>
           </div>
@@ -484,7 +496,7 @@ export function ReviewDrawer({
                 </div>
               )}
               <div className="wl-notice-box info">
-                <strong>Ponto de restauração automático:</strong> Antes de gravar qualquer alteração, o motor transacional salva os valores atuais para permitir desfazer em um clique.
+                <strong>Recuperação de políticas:</strong> O histórico permite consultar os valores salvos e revisar a restauração das políticas elegíveis.
               </div>
             </div>
           </section>

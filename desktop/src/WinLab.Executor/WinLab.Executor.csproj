@@ -7,7 +7,7 @@
     <LangVersion>12</LangVersion>
     <RootNamespace>WinLab.Executor</RootNamespace>
     <AssemblyName>WinLab.Executor</AssemblyName>
-    <Version>0.9.3</Version>
+    <Version>0.9.4</Version>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <StartupHookSupport>false</StartupHookSupport>
     <DebuggerSupport>false</DebuggerSupport>

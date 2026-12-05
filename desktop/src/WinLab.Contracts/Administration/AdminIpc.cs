@@ -16,7 +16,8 @@ using WinLab.Contracts.Transactions;
 namespace WinLab.Contracts.Administration;
 
 public sealed class AdminIpc(AdminAccountService accounts, WindowsAdminDiagnostics diagnostics,
-    AdminPermissionService permissions)
+    AdminPermissionService permissions, Func<AdminManagementDto>? sessionManagement = null,
+    Func<Semaphore>? openWriteGate = null)
 {
     public const string AdministrativeWriteLock = @"Global\WinLab.Administration.Sprint03";
 
@@ -24,40 +25,56 @@ public sealed class AdminIpc(AdminAccountService accounts, WindowsAdminDiagnosti
         permissions.CanRestoreBatch(transaction, history);
 
     public static AdminIpc ForWindows(IAdminAccountStore accountStore, IRegistryService registry,
-        IUserHiveManager hives, IWindowsScanner scanner)
+        IUserHiveManager hives, IWindowsScanner scanner, bool canAccessRawJournal = true)
     {
         var catalog = new PolicyCatalog(includeAdminPermissions: true);
-        var journal = new AdminPolicyJournal(catalog, registry, hives);
+        var journal = new AdminPolicyJournal(catalog, registry, hives, canAccessRawJournal);
         var capabilities = new AdminWindowsPolicyCapabilities();
         var expansion = new ExpansionEngine(registry, WindowsPolicyCapabilities.Query);
         var appLocker = new AppLockerAudit(registry, new WindowsAppLocker(scanner));
-        var service = new AdminPermissionService(catalog, registry, new NonElevatedUserHiveReader(), journal, accountStore,
+        var service = new AdminPermissionService(catalog, registry, hives, journal, accountStore,
             WindowsAdminDiagnostics.QueryManagement, capabilities.Query, expansion, appLocker.QueryAsync,
-            ExecutorInstallTrust.IsPolicyStoreProtected);
+            ExecutorInstallTrust.IsPolicyStoreProtected, userPoliciesOnly: true);
         return new(new AdminAccountService(accountStore, WindowsAdminDiagnostics.QueryManagement),
             new WindowsAdminDiagnostics(registry), service);
     }
 
     public async Task<IpcResponse<object>> HandleAsync(string id, string action, JsonElement root, bool authorized,
         Func<Task<IpcResponse<object>>>? callExecutor = null, CancellationToken ct = default,
-        string? authorizationBlock = null, string? authorizationCode = null)
+        string? authorizationBlock = null, string? authorizationCode = null, bool executorConnected = false)
     {
         try
         {
             bool legacy = action == IpcConstants.ActionCreateLocalAccount;
             var request = legacy ? AdminRequest.ParseLegacyAccount(root) : AdminRequest.Parse(action, root);
             bool accountAction = legacy || action is AdminActions.AccountsQuery or AdminActions.AccountsPreview or AdminActions.AccountsApply;
-            if (authorized && callExecutor != null && accountAction && (request.ElevatedRead || legacy || AdminActions.IsMutation(action)))
+            bool recoveryRead = action is AdminActions.PermissionsPreview or AdminActions.PermissionsQuery or AdminActions.DiagnosticsQuery;
+            if (authorized && callExecutor != null)
             {
-                // An elevated token cannot supersede evidence of institutional management in the desktop session.
-                var management = WindowsAdminDiagnostics.QueryManagement();
-                if (management.Status == "Detected" || management.EntraScope == "User")
-                    return IpcResponse<object>.Fail(id,
-                        "O Windows detectou gerenciamento institucional ou uma conta corporativa ou de estudante conectada. Atualize o diagnóstico e consulte o administrador.",
-                        "INSTITUTIONAL_ACCOUNT_MANAGEMENT");
+                // Keep the desktop session's management decision when elevation uses a different context.
+                if (legacy || AdminActions.IsMutation(action) || accountAction && request.ElevatedRead || recoveryRead)
+                {
+                    var management = (sessionManagement ?? WindowsAdminDiagnostics.QueryManagement)();
+                    if (management.Status == "Detected" || management.EntraScope == "User" ||
+                        !accountAction && management.Status != "NotDetected")
+                    {
+                        if (!recoveryRead)
+                            return IpcResponse<object>.Fail(id,
+                                "O Windows detectou gerenciamento institucional ou uma conta corporativa ou de estudante conectada. Atualize o diagnóstico e consulte o administrador.",
+                                "INSTITUTIONAL_ACCOUNT_MANAGEMENT");
+                        authorized = false;
+                    }
+                }
+
+                if (authorized && recoveryRead && (request.ElevatedRead || executorConnected ||
+                    action == AdminActions.PermissionsPreview))
+                    return await callExecutor();
             }
 
-            if (request.ElevatedRead)
+            if (recoveryRead && !authorized && callExecutor == null)
+                return IpcResponse<object>.Fail(id, ExecutorInstallTrust.ReadOnlyMessage, "TRUSTED_EXECUTOR_REQUIRED");
+
+            if (request.ElevatedRead && !recoveryRead)
             {
                 if (!authorized)
                     return IpcResponse<object>.Fail(id, authorizationBlock ?? ExecutorInstallTrust.ReadOnlyMessage,
@@ -73,8 +90,8 @@ public sealed class AdminIpc(AdminAccountService accounts, WindowsAdminDiagnosti
                 if (callExecutor != null) return await callExecutor();
 
                 ct.ThrowIfCancellationRequested();
-                using var operation = OperatingSystem.IsWindows()
-                    ? OpenProtectedWriteLock(AdministrativeWriteLock) : new Semaphore(1, 1);
+                using var operation = openWriteGate?.Invoke() ?? (OperatingSystem.IsWindows()
+                    ? OpenProtectedWriteLock(AdministrativeWriteLock) : new Semaphore(1, 1));
                 if (!operation.WaitOne(0))
                     return IpcResponse<object>.Fail(id, "Outra alteração administrativa está em andamento.", "ADMIN_BUSY");
                 try

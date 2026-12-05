@@ -236,6 +236,15 @@ namespace WinLab.Contracts
         public string? LastVerified { get; set; }
     }
 
+    public sealed record LocalPolicyObservation(
+        [property: JsonPropertyName("computerName")] string ComputerName,
+        [property: JsonPropertyName("targetUserSid")] string? TargetUserSid,
+        [property: JsonPropertyName("observedAt")] string ObservedAt)
+    {
+        [JsonPropertyName("source")]
+        public string Source => "windows-local-policy-probe";
+    }
+
     public class PolicyStateSummaryDto
     {
         [JsonPropertyName("totalPolicies")]
@@ -252,6 +261,9 @@ namespace WinLab.Contracts
 
         [JsonPropertyName("items")]
         public List<PolicyItemDto> Items { get; set; } = new List<PolicyItemDto>();
+
+        [JsonPropertyName("observation")]
+        public LocalPolicyObservation? Observation { get; set; }
     }
 
     public class PolicyProbeResult

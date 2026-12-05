@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import type { IpcResponse, LocalUserDto } from "./contracts";
 import {
   ACCOUNT_PASSWORD_ERROR,
@@ -81,6 +81,12 @@ export function AccountsSectionView({
   const [pendingActionLabel, setPendingActionLabel] = useState<string | null>(null);
   const [recoveryPassword, setRecoveryPassword] = useState("");
   const [localBusy, setLocalBusy] = useState(false);
+  const accountViewLifetime = useRef<AbortController | null>(null);
+  useLayoutEffect(() => {
+    const lifetime = new AbortController();
+    accountViewLifetime.current = lifetime;
+    return () => lifetime.abort();
+  }, []);
 
   const unifiedRows = buildUnifiedAccountRows(legacyAccounts ? localUsers : null, adminAccountsData);
   const effectiveBusy = busy || localBusy || isScanning;
@@ -108,7 +114,8 @@ export function AccountsSectionView({
   }
 
   async function requestAccountPreview(plan: AdminAccountPlan, actionLabel: string) {
-    if (effectiveBusy || !adminCanWrite || !canOperateAgent) return;
+    const lifetime = accountViewLifetime.current?.signal;
+    if (!lifetime || lifetime.aborted || effectiveBusy || !adminCanWrite || !canOperateAgent) return;
     dismissPreview();
     onNotify(null);
     setLocalBusy(true);
@@ -117,6 +124,7 @@ export function AccountsSectionView({
         ADMIN_IPC_ACTIONS.ACCOUNTS_PREVIEW,
         adminAccountsData?.elevatedRead ? { ...plan, elevatedRead: true } : plan
       );
+      if (lifetime.aborted) return;
       if (!previewRes.success || !previewRes.data) {
         clearCredentials();
         onNotify({
@@ -131,10 +139,12 @@ export function AccountsSectionView({
       setAdminPreview(previewRes.data);
       setPendingActionLabel(actionLabel);
     } catch {
-      clearCredentials();
-      onNotify({ tone: "error", message: "A prévia ficou indisponível. Atualize a leitura e tente novamente." });
+      if (!lifetime.aborted) {
+        clearCredentials();
+        onNotify({ tone: "error", message: "A prévia ficou indisponível. Atualize a leitura e tente novamente." });
+      }
     } finally {
-      setLocalBusy(false);
+      if (!lifetime.aborted) setLocalBusy(false);
     }
   }
 
@@ -170,7 +180,8 @@ export function AccountsSectionView({
   }
 
   async function handleConfirmAdminAccountPreview() {
-    if (effectiveBusy || !canOperateAgent || !adminCanWrite || !adminPreview?.canApply || !pendingPlan ||
+    const lifetime = accountViewLifetime.current?.signal;
+    if (!lifetime || lifetime.aborted || effectiveBusy || !canOperateAgent || !adminCanWrite || !adminPreview?.canApply || !pendingPlan ||
         (isCreatePreview && !canConfirmCreate) || (isRecoveryPreview && !isValidRecoveryCredential(recoveryPassword))) return;
     onNotify(null);
     setLocalBusy(true);
@@ -198,6 +209,7 @@ export function AccountsSectionView({
       const response = sendIpc<AdminAccountResultDto>(ADMIN_IPC_ACTIONS.ACCOUNTS_APPLY, payload);
       clearCredentials();
       const res = await response;
+      if (lifetime.aborted) return;
       if (res.success && res.data) {
         const appliedOperation = pendingPlan.operation;
         dismissPreview();
@@ -205,6 +217,7 @@ export function AccountsSectionView({
           onAccountNameChange("");
         }
         await onRefreshAccounts();
+        if (lifetime.aborted) return;
         if (
           appliedOperation === "Create" &&
           res.data.account.role === "Student" &&
@@ -212,6 +225,7 @@ export function AccountsSectionView({
         ) {
           await onSelectUser(res.data.account.sid);
         }
+        if (lifetime.aborted) return;
         onNotify({
           tone: "success",
           message: res.data.message || `Operação concluída para '${res.data.account.name}'.`
@@ -222,18 +236,24 @@ export function AccountsSectionView({
           dismissPreview();
           await onRefreshAccounts();
         }
-        onNotify({ tone: "error", message: res.error || "Falha ao aplicar alteração da conta." });
+        if (!lifetime.aborted) onNotify({ tone: "error", message: res.error || "Falha ao aplicar alteração da conta." });
       }
     } catch {
-      dismissPreview();
-      onNotify({ tone: "error", message: "A operação ficou sem confirmação. Atualize a lista de contas antes de tentar novamente." });
+      if (!lifetime.aborted) {
+        dismissPreview();
+        onNotify({ tone: "error", message: "A operação ficou sem confirmação. Atualize a lista de contas antes de tentar novamente." });
+      }
     } finally {
-      clearCredentials();
-      setLocalBusy(false);
+      if (!lifetime.aborted) {
+        clearCredentials();
+        setLocalBusy(false);
+      }
     }
   }
 
   async function verifyUnderUac() {
+    const lifetime = accountViewLifetime.current?.signal;
+    if (!lifetime || lifetime.aborted) return;
     dismissPreview();
     clearCredentials();
     onNotify(null);
@@ -241,9 +261,9 @@ export function AccountsSectionView({
     try {
       await onCheckAccountsUnderUac();
     } catch {
-      onNotify({ tone: "error", message: "A consulta sob UAC ficou indisponível. Atualize a lista de contas e tente novamente." });
+      if (!lifetime.aborted) onNotify({ tone: "error", message: "A consulta sob UAC ficou indisponível. Atualize a lista de contas e tente novamente." });
     } finally {
-      setLocalBusy(false);
+      if (!lifetime.aborted) setLocalBusy(false);
     }
   }
 

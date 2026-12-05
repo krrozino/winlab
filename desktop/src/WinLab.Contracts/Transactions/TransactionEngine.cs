@@ -4,6 +4,7 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text.Json;
+using System.Security.Cryptography;
 using System.Threading;
 using System.Threading.Tasks;
 using WinLab.Contracts.Policies;
@@ -20,7 +21,10 @@ namespace WinLab.Contracts.Transactions
         private readonly string _transactionDir;
         private readonly Func<string, FileMode, Stream>? _protectedRecordWriter;
         private readonly Func<string, bool>? _verifyProtectedRecord;
+        private readonly Func<string?>? _readMachineBinding;
+        private readonly bool _userPoliciesOnly;
         private const string SnapshotExtension = ".snapshot";
+        private const string InitialBaselineExtension = ".baseline";
         private readonly SemaphoreSlim _lock = new(1, 1);
 
         public TransactionEngine(
@@ -30,7 +34,9 @@ namespace WinLab.Contracts.Transactions
             string? transactionDirectory = null,
             bool createDirectory = true,
             Func<string, FileMode, Stream>? protectedRecordWriter = null,
-            Func<string, bool>? verifyProtectedRecord = null)
+            Func<string, bool>? verifyProtectedRecord = null,
+            Func<string?>? readMachineBinding = null,
+            bool userPoliciesOnly = false)
         {
             _catalog = catalog ?? throw new ArgumentNullException(nameof(catalog));
             _registry = registry ?? throw new ArgumentNullException(nameof(registry));
@@ -39,6 +45,10 @@ namespace WinLab.Contracts.Transactions
             _transactionDir = ResolveTransactionDirectory(transactionDirectory);
             _protectedRecordWriter = protectedRecordWriter;
             _verifyProtectedRecord = verifyProtectedRecord;
+            if (userPoliciesOnly && (protectedRecordWriter == null || verifyProtectedRecord == null || readMachineBinding == null))
+                throw new ArgumentException("O escopo da candidata exige armazenamento protegido e identidade do computador.");
+            _readMachineBinding = readMachineBinding;
+            _userPoliciesOnly = userPoliciesOnly;
 
             if (createDirectory && !Directory.Exists(_transactionDir))
             {
@@ -183,6 +193,61 @@ namespace WinLab.Contracts.Transactions
             return true;
         }
 
+        public bool IsBoundToThisMachine(TransactionDto transaction)
+        {
+            if (_readMachineBinding == null) return true;
+            string? machine = _readMachineBinding();
+            return machine != null && string.Equals(transaction.MachineBinding, machine, StringComparison.Ordinal);
+        }
+
+        private string? CaptureMachineBinding()
+        {
+            if (_readMachineBinding == null) return null;
+            return _readMachineBinding() ?? throw new InvalidOperationException("A identidade do computador não pôde ser confirmada.");
+        }
+
+        public async Task<(string Id, DateTime CapturedAt, int EntryCount)> CaptureVerifiedInitialBaselineAsync(
+            string targetUserSid, CancellationToken ct = default)
+        {
+            await _lock.WaitAsync(ct);
+            try
+            {
+                if (!SecurityValidator.ValidateTargetUserSid(targetUserSid).IsValid ||
+                    _hiveManager.ClassifyAccountPrivilege(targetUserSid) != AccountPrivilegeClassification.StandardUser)
+                    throw new InvalidOperationException("Não foi possível confirmar o escopo da conta padrão.");
+
+                string? machine = CaptureMachineBinding();
+                var policies = _catalog.GetAllPolicies().Where(policy => policy.Scope == PolicyScope.User);
+                var (baseline, rollbackPlan) = _snapshotManager.CaptureBaseline(policies, targetUserSid, requireComplete: true);
+                if (baseline.Entries.Count == 0)
+                    throw new InvalidOperationException("A captura inicial não contém políticas recuperáveis.");
+
+                var record = new TransactionDto
+                {
+                    CreatedAt = baseline.CapturedAt,
+                    MachineBinding = machine,
+                    TargetUserSid = targetUserSid,
+                    Baseline = baseline,
+                    RollbackPlan = rollbackPlan
+                };
+
+                if (!TryResolveTransactionFilePath(record.TransactionId, out string path))
+                    throw new IOException("O caminho da captura inicial não é confiável.");
+
+                // An inventory of the initial registry state is separate from transactions in the rollback history.
+                path += InitialBaselineExtension;
+                await PublishVerifiedRecordAsync(record, path, ct);
+                await VerifyPersistedRecordAsync(record, path, ct);
+                if (!IsBoundToThisMachine(record))
+                    throw new InvalidOperationException("A identidade do computador mudou durante a captura.");
+                return (record.TransactionId, baseline.CapturedAt, baseline.Entries.Count);
+            }
+            finally
+            {
+                _lock.Release();
+            }
+        }
+
         public async Task<ApplyTransactionResultDto> ApplyTransactionAsync(
             ApplyTransactionRequestDto request,
             CancellationToken ct = default,
@@ -204,21 +269,32 @@ namespace WinLab.Contracts.Transactions
                     };
                 }
 
+                if (_userPoliciesOnly && (!Guid.TryParseExact(txId, "D", out var rcTransactionId) || rcTransactionId == Guid.Empty ||
+                    request.Policies.Count != 1 ||
+                    request.Policies[0] is not { PolicyId.Length: > 0 } operation ||
+                    _catalog.GetPolicy(operation.PolicyId) is not RegistryValuePolicyHandler { Scope: PolicyScope.User } ||
+                    !SecurityValidator.ValidateTargetUserSid(request.TargetUserSid).IsValid))
+                    return new ApplyTransactionResultDto
+                    {
+                        TransactionId = txId,
+                        Status = TransactionStatus.Failed,
+                        Success = false,
+                        Message = "A candidata aceita uma política de usuário por operação, para uma conta padrão selecionada."
+                    };
+
                 var tx = new TransactionDto
                 {
                     TransactionId = txId,
                     Status = TransactionStatus.Pending,
                     CreatedAt = DateTime.UtcNow,
-                    TargetUserName = request.TargetUserName,
+                    MachineBinding = CaptureMachineBinding(),
+                    RecoveryOrder = _userPoliciesOnly ? await NextRecoveryOrderAsync(ct) : null,
+                    TargetUserName = _userPoliciesOnly ? null : request.TargetUserName,
                     TargetUserSid = request.TargetUserSid
                 };
 
-                // Atomic cross-instance reservation of the normalized TransactionId.
-                // FileMode.CreateNew fails when the file already exists (O_CREAT|O_EXCL on
-                // POSIX, CREATE_NEW on NTFS), so exactly one engine — in-process or
-                // cross-process — can claim an id before any baseline capture or registry
-                // mutation. A crash after the reservation leaves an orphan record that
-                // squats the id (fail-safe: nothing pre-existing is ever overwritten).
+                // Reserve the ID once across processes. For protected records, publish the
+                // verified anchor without replacement so readers never see a torn reservation.
                 if (!TryResolveTransactionFilePath(txId, out string reservedPath))
                 {
                     return new ApplyTransactionResultDto
@@ -232,7 +308,10 @@ namespace WinLab.Contracts.Transactions
 
                 try
                 {
-                    await WriteTransactionRecordAsync(tx, reservedPath, FileMode.CreateNew, ct);
+                    if (_protectedRecordWriter == null)
+                        await WriteTransactionRecordAsync(tx, reservedPath, FileMode.CreateNew, ct);
+                    else
+                        await PublishVerifiedRecordAsync(tx, reservedPath, ct);
                 }
                 catch (IOException) when (File.Exists(reservedPath))
                 {
@@ -393,7 +472,7 @@ namespace WinLab.Contracts.Transactions
                 {
                     (baseline, rollbackPlan) = _snapshotManager.CaptureBaseline(
                         handlers.Select(h => h.Handler),
-                        request.TargetUserSid);
+                        request.TargetUserSid, requireComplete: _protectedRecordWriter != null);
                     if (confirmBaseline != null && !confirmBaseline(baseline))
                         throw new InvalidOperationException("O registro não atende às precondições da operação. Nenhuma política foi alterada.");
                 }
@@ -414,11 +493,20 @@ namespace WinLab.Contracts.Transactions
 
                 tx.Baseline = baseline;
                 tx.RollbackPlan = rollbackPlan;
+                if (_userPoliciesOnly)
+                {
+                    tx.RecoveryIntent = handlers.Single().DesiredState;
+                    tx.RecoveryDigest = ComputeRecoveryDigest(tx);
+                }
                 await SaveTransactionAsync(tx, ct);
 
                 // 4. Sequential Apply with Immediate Verification
                 tx.Status = TransactionStatus.Applying;
                 await SaveTransactionAsync(tx, ct);
+                if (_protectedRecordWriter != null)
+                    await VerifyPersistedRecordAsync(tx, FindSnapshot(reservedPath).Path, ct);
+                if (!IsBoundToThisMachine(tx))
+                    throw new InvalidOperationException("A identidade do computador mudou antes da alteração.");
 
                 var appliedHandlers = new List<IPolicyHandler>();
                 var initiatedPolicyIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -426,6 +514,12 @@ namespace WinLab.Contracts.Transactions
 
                 foreach (var (handler, desiredState) in handlers)
                 {
+                    if (_protectedRecordWriter != null && initiatedPolicyIds.Count > 0 && ct.IsCancellationRequested)
+                    {
+                        tx.FailureReason = "Operação interrompida após iniciar a escrita.";
+                        failureOccurred = true;
+                        break;
+                    }
                     ct.ThrowIfCancellationRequested();
 
                     // Record before mutation starts so partial writes inside a multi-write handler are always rolled back
@@ -512,75 +606,78 @@ namespace WinLab.Contracts.Transactions
                     });
 
                     tx.Status = TransactionStatus.Applying;
-                    await SaveTransactionAsync(tx, ct);
+                    if (!await TrySaveAppliedProgressAsync(tx, ct))
+                    {
+                        failureOccurred = true;
+                        break;
+                    }
                 }
 
-                // 5. Handle Outcome: Commit or Automated Rollback
                 if (!failureOccurred)
                 {
                     tx.Status = TransactionStatus.Committed;
                     tx.UpdatedAt = DateTime.UtcNow;
-                    await SaveTransactionAsync(tx, ct);
-
-                    return new ApplyTransactionResultDto
+                    if (await TrySaveAppliedProgressAsync(tx, ct))
                     {
-                        TransactionId = txId,
-                        Status = TransactionStatus.Committed,
-                        AppliedCount = tx.Actions.Count,
-                        RolledBackCount = 0,
-                        Success = true,
-                        Message = $"Todas as {tx.Actions.Count} políticas foram aplicadas, verificadas e confirmadas com sucesso."
-                    };
-                }
-                else
-                {
-                    // Trigger Automated Rollback for all initiated/applied items in reverse order
-                    tx.Status = TransactionStatus.RollingBack;
-                    await SaveTransactionAsync(tx, ct);
-
-                    var appliedPolicyIds = appliedHandlers.Select(h => h.PolicyId).ToHashSet(StringComparer.OrdinalIgnoreCase);
-                    var (rolledBackCount, rollbackFailures, rollbackErrors) = await ExecuteRollbackPlanAsync(
-                        tx,
-                        initiatedPolicyIds,
-                        ct,
-                        appliedPolicyIds);
-
-                    if (rollbackFailures > 0)
-                    {
-                        tx.Status = TransactionStatus.Failed;
-                        tx.FailureReason = $"{tx.FailureReason} | Recuperação incompleta: {string.Join("; ", rollbackErrors)}";
-                        tx.UpdatedAt = DateTime.UtcNow;
-                        await SaveTransactionAsync(tx, ct);
-
                         return new ApplyTransactionResultDto
                         {
                             TransactionId = txId,
-                            Status = TransactionStatus.Failed,
-                            Success = false,
-                            FailedPolicyId = tx.FailedPolicyId,
-                            FailureReason = tx.FailureReason,
-                            AppliedCount = appliedHandlers.Count,
-                            RolledBackCount = rolledBackCount,
-                            Message = $"Aplicação interrompida em '{tx.FailedPolicyId}' com recuperação incompleta: {rolledBackCount} item(ns) revertido(s) e {rollbackFailures} falha(s) no rollback."
+                            Status = TransactionStatus.Committed,
+                            AppliedCount = tx.Actions.Count,
+                            RolledBackCount = 0,
+                            Success = true,
+                            Message = $"Todas as {tx.Actions.Count} políticas foram aplicadas, verificadas e confirmadas com sucesso."
                         };
                     }
+                }
 
-                    tx.Status = TransactionStatus.RolledBack;
+                tx.Status = TransactionStatus.RollingBack;
+                await SaveRecoveryProgressAsync(tx);
+
+                var appliedPolicyIds = appliedHandlers.Select(h => h.PolicyId).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                var (rolledBackCount, rollbackFailures, rollbackErrors) = await ExecuteRollbackPlanAsync(
+                    tx,
+                    initiatedPolicyIds,
+                    CancellationToken.None,
+                    appliedPolicyIds);
+
+                if (rollbackFailures > 0)
+                {
+                    tx.Status = _userPoliciesOnly ? TransactionStatus.RollingBack : TransactionStatus.Failed;
+                    tx.FailureReason = $"{tx.FailureReason} | Recuperação incompleta: {string.Join("; ", rollbackErrors)}";
                     tx.UpdatedAt = DateTime.UtcNow;
-                    await SaveTransactionAsync(tx, ct);
+                    await SaveRecoveryProgressAsync(tx);
 
                     return new ApplyTransactionResultDto
                     {
                         TransactionId = txId,
-                        Status = TransactionStatus.RolledBack,
+                        Status = TransactionStatus.Failed,
                         Success = false,
                         FailedPolicyId = tx.FailedPolicyId,
                         FailureReason = tx.FailureReason,
                         AppliedCount = appliedHandlers.Count,
                         RolledBackCount = rolledBackCount,
-                        Message = $"Aplicação interrompida em '{tx.FailedPolicyId}'. Rollback automático reverteu {rolledBackCount} política(s) para a baseline original."
+                        Message = $"Aplicação interrompida em '{tx.FailedPolicyId}' com recuperação incompleta: {rolledBackCount} item(ns) revertido(s) e {rollbackFailures} falha(s) no rollback."
                     };
                 }
+
+                tx.Status = TransactionStatus.RolledBack;
+                tx.UpdatedAt = DateTime.UtcNow;
+                bool recoveryRecorded = await SaveRecoveryProgressAsync(tx);
+
+                return new ApplyTransactionResultDto
+                {
+                    TransactionId = txId,
+                    Status = TransactionStatus.RolledBack,
+                    Success = false,
+                    FailedPolicyId = tx.FailedPolicyId,
+                    FailureReason = tx.FailureReason,
+                    AppliedCount = appliedHandlers.Count,
+                    RolledBackCount = rolledBackCount,
+                    Message = recoveryRecorded
+                        ? $"Aplicação interrompida. A recuperação automática reverteu {rolledBackCount} item(ns) para o estado anterior."
+                        : $"Aplicação interrompida. A recuperação automática reverteu {rolledBackCount} item(ns), mas o histórico não pôde registrar o resultado."
+                };
             }
             finally
             {
@@ -609,7 +706,23 @@ namespace WinLab.Contracts.Transactions
                     };
                 }
 
-                if (confirmCurrent != null && !confirmCurrent(tx))
+                if (!IsBoundToThisMachine(tx) || (_userPoliciesOnly &&
+                    (!HasVerifiedRecovery(tx) ||
+                    !SecurityValidator.ValidateTargetUserSid(request.TargetUserSid).IsValid ||
+                    !string.Equals(request.TargetUserSid, tx.TargetUserSid, StringComparison.OrdinalIgnoreCase) ||
+                    _hiveManager.ClassifyAccountPrivilege(request.TargetUserSid) != AccountPrivilegeClassification.StandardUser ||
+                    tx.Baseline.Entries.Count == 0 ||
+                    tx.Baseline.Entries.Any(entry => entry.Scope != PolicyScope.User) ||
+                    tx.RollbackPlan.Any(step => step.Scope != PolicyScope.User))))
+                    return new RollbackResultDto
+                    {
+                        TransactionId = tx.TransactionId,
+                        Status = tx.Status,
+                        Success = false,
+                        Error = "A cópia de recuperação não corresponde ao computador e à conta escolhidos."
+                    };
+
+                if (confirmCurrent == null ? _userPoliciesOnly : !confirmCurrent(tx))
                     return new RollbackResultDto
                     {
                         TransactionId = tx.TransactionId,
@@ -648,9 +761,9 @@ namespace WinLab.Contracts.Transactions
 
                 var selectedActions = policyId == null ? [] : tx.Actions.Where(action =>
                     string.Equals(action.PolicyId, policyId, StringComparison.OrdinalIgnoreCase)).ToArray();
-                if (policyId == null)
+                if (policyId == null || _userPoliciesOnly)
                     tx.Status = TransactionStatus.RollingBack;
-                else
+                if (policyId != null)
                     foreach (var action in selectedActions) action.Status = "RollingBack";
                 await SaveTransactionAsync(tx, ct);
 
@@ -669,10 +782,9 @@ namespace WinLab.Contracts.Transactions
                 if (rollbackFailures > 0)
                 {
                     string incompleteMsg = $"Recuperação incompleta na transação '{request.TransactionId}': {restored} item(ns) restaurado(s), {rollbackFailures} falha(s) ({string.Join("; ", rollbackErrors)}).";
-                    if (policyId == null)
+                    if (policyId == null && !_userPoliciesOnly)
                         tx.Status = TransactionStatus.Failed;
-                    else
-                        foreach (var action in selectedActions) action.Status = "RollbackFailed";
+                    foreach (var action in selectedActions) action.Status = "RollbackFailed";
                     tx.FailureReason = incompleteMsg;
                     tx.UpdatedAt = DateTime.UtcNow;
                     await SaveTransactionAsync(tx, ct);
@@ -690,7 +802,7 @@ namespace WinLab.Contracts.Transactions
 
                 foreach (var action in selectedActions) action.Status = "RolledBackAndVerified";
 
-                tx.Status = policyId == null || tx.Actions.All(action => action.Status == "RolledBackAndVerified")
+                tx.Status = policyId == null || _userPoliciesOnly || tx.Actions.All(action => action.Status == "RolledBackAndVerified")
                     ? TransactionStatus.RolledBack : TransactionStatus.Committed;
                 tx.UpdatedAt = DateTime.UtcNow;
                 await SaveTransactionAsync(tx, ct);
@@ -708,6 +820,46 @@ namespace WinLab.Contracts.Transactions
             {
                 _lock.Release();
             }
+        }
+
+        internal static bool HasVerifiedRecovery(TransactionDto transaction) =>
+            transaction.RecoveryIntent is PolicyDesiredState.Blocked or PolicyDesiredState.NotConfigured &&
+            transaction.RecoveryOrder > 0 && transaction.RecoveryDigest != null && transaction.Baseline?.Entries != null && transaction.RollbackPlan != null &&
+            transaction.RollbackPlan.All(step => step != null) &&
+            string.Equals(transaction.RecoveryDigest, ComputeRecoveryDigest(transaction), StringComparison.Ordinal);
+
+        private static string ComputeRecoveryDigest(TransactionDto transaction) => Convert.ToHexString(SHA256.HashData(
+            JsonSerializer.SerializeToUtf8Bytes(new
+            {
+                transaction.TransactionId,
+                transaction.CreatedAt,
+                transaction.MachineBinding,
+                transaction.TargetUserSid,
+                transaction.RecoveryIntent,
+                transaction.RecoveryOrder,
+                transaction.Baseline,
+                Steps = transaction.RollbackPlan.Select(step => new
+                {
+                    step.Sequence, step.PolicyId, step.Scope, step.Hive, step.SubKey, step.RelativeSubKey,
+                    step.ValueName, step.Operation, step.RestoreKind, step.RestoreValue
+                }).ToArray()
+            })));
+
+        private async Task<long> NextRecoveryOrderAsync(CancellationToken ct)
+        {
+            // The native callers hold the administrative write gate across reservation and mutation.
+            // A machine's clock is not an ordering authority across reboots.
+            var orders = new HashSet<long>();
+            foreach (string path in Directory.EnumerateFiles(_transactionDir, "*.json"))
+            {
+                ct.ThrowIfCancellationRequested();
+                string id = Path.GetFileNameWithoutExtension(path);
+                var transaction = await LoadTransactionAsync(id, ct);
+                if (transaction == null || transaction.TransactionId != id || !IsBoundToThisMachine(transaction) ||
+                    transaction.RecoveryOrder is not > 0 || !orders.Add(transaction.RecoveryOrder.Value))
+                    throw new IOException("Não foi possível confirmar a ordem do histórico de recuperação.");
+            }
+            return orders.Count == 0 ? 1 : checked(orders.Max() + 1);
         }
 
         private static bool IsConfirmedActiveState(PolicyEffectiveState state)
@@ -750,6 +902,8 @@ namespace WinLab.Contracts.Transactions
                     var (hive, resolvedSubKey) = ResolveStepTarget(step, tx.TargetUserSid, hiveScope);
                     var snapshotEntry = FindMatchingSnapshotEntry(tx.Baseline, step, tx.TargetUserSid, resolvedSubKey);
                     bool stepWasPreviouslyApplied = appliedPolicyFilter == null || appliedPolicyFilter.Contains(step.PolicyId);
+                    if (_userPoliciesOnly && !MatchesRecoverableValue(tx, step, hive, resolvedSubKey))
+                        throw new InvalidOperationException("O valor atual diverge do estado anterior e da alteração registrada.");
 
                     if (string.Equals(step.Operation, "DeleteValue", StringComparison.OrdinalIgnoreCase))
                     {
@@ -848,6 +1002,21 @@ namespace WinLab.Contracts.Transactions
             return (restoredCount, failedCount, errors);
         }
 
+        private bool MatchesRecoverableValue(TransactionDto tx, RollbackStepDto step, RegistryHiveType hive, string subKey)
+        {
+            bool absent = IsRegistryValueAbsent(hive, subKey, step.ValueName);
+            bool matchesBaseline = step.Operation == "DeleteValue" ? absent :
+                Enum.TryParse<RegistryValueType>(step.RestoreKind, out var kind) &&
+                VerifyRestoredRegistryValue(hive, subKey, step.ValueName, kind,
+                    NormalizeRegistryValue(kind, step.RestoreValue), out _);
+            if (matchesBaseline) return true;
+            if (step.Status == "RolledBackAndVerified") return false;
+            if (tx.RecoveryIntent == PolicyDesiredState.NotConfigured) return absent;
+            return tx.RecoveryIntent == PolicyDesiredState.Blocked &&
+                _catalog.GetPolicy(step.PolicyId) is RegistryValuePolicyHandler { Scope: PolicyScope.User } handler &&
+                VerifyRestoredRegistryValue(hive, subKey, step.ValueName, handler.ValueType, handler.BlockedValue, out _);
+        }
+
         private bool IsUserScopedStep(RollbackStepDto step, string? targetUserSid)
         {
             if (step.Scope.HasValue)
@@ -902,6 +1071,10 @@ namespace WinLab.Contracts.Transactions
                     throw new InvalidOperationException(
                         hiveScope?.ErrorMessage ?? $"Hive do usuário '{targetUserSid}' indisponível no momento da recuperação.");
                 }
+
+                if (_userPoliciesOnly && (!string.Equals(hiveScope.UserSid, targetUserSid, StringComparison.OrdinalIgnoreCase) ||
+                    string.IsNullOrWhiteSpace(hiveScope.RootPath) || hiveScope.RootPath.Equals("Software", StringComparison.OrdinalIgnoreCase)))
+                    throw new InvalidOperationException("O perfil lido não corresponde ao alvo de recuperação.");
 
                 string relativeSubKey = ResolveRelativeSubKey(step, targetUserSid);
                 if (string.IsNullOrWhiteSpace(relativeSubKey))
@@ -1380,14 +1553,7 @@ namespace WinLab.Contracts.Transactions
                 var (_, latest) = FindSnapshot(protectedPath);
                 string suffix = checked(latest + 1).ToString("D12", CultureInfo.InvariantCulture);
                 string next = $"{protectedPath}.{suffix}{SnapshotExtension}";
-                string temporary = $"{next}.{Guid.NewGuid():N}.tmp";
-                try
-                {
-                    await WriteTransactionRecordAsync(tx, temporary, FileMode.CreateNew, ct);
-                    // Snapshots imutáveis podem ser publicados mesmo se outro processo estiver lendo a versão anterior.
-                    File.Move(temporary, next);
-                }
-                finally { File.Delete(temporary); }
+                await PublishVerifiedRecordAsync(tx, next, ct);
                 return;
             }
 
@@ -1414,6 +1580,64 @@ namespace WinLab.Contracts.Transactions
             {
                 // In purely in-memory test mocks without file system permissions, continue gracefully
             }
+        }
+
+        private async Task<bool> TrySaveAppliedProgressAsync(TransactionDto transaction, CancellationToken ct)
+        {
+            try
+            {
+                await SaveTransactionAsync(transaction, ct);
+                return true;
+            }
+            catch (Exception ex) when (_protectedRecordWriter != null && (IsJournalFailure(ex) || ex is OperationCanceledException))
+            {
+                transaction.FailureReason = "Não foi possível confirmar a alteração no histórico.";
+                return false;
+            }
+        }
+
+        private async Task<bool> SaveRecoveryProgressAsync(TransactionDto transaction)
+        {
+            try
+            {
+                // The confirmed pre-write record still exists when the journal becomes unwritable.
+                await SaveTransactionAsync(transaction, CancellationToken.None);
+                return true;
+            }
+            catch (Exception ex) when (IsJournalFailure(ex))
+            {
+                return false;
+            }
+        }
+
+        private static bool IsJournalFailure(Exception ex) =>
+            ex is IOException or UnauthorizedAccessException or System.Security.SecurityException or JsonException;
+
+        private async Task PublishVerifiedRecordAsync(TransactionDto record, string path, CancellationToken ct)
+        {
+            string temporary = $"{path}.{Guid.NewGuid():N}.tmp";
+            try
+            {
+                await WriteTransactionRecordAsync(record, temporary, FileMode.CreateNew, ct);
+                await VerifyPersistedRecordAsync(record, temporary, ct);
+                // Only publish a complete new record. Existing recovery records are immutable.
+                File.Move(temporary, path);
+            }
+            finally
+            {
+                File.Delete(temporary);
+            }
+        }
+
+        private async Task VerifyPersistedRecordAsync(TransactionDto expected, string path, CancellationToken ct)
+        {
+            if (_verifyProtectedRecord != null && !_verifyProtectedRecord(path))
+                throw new UnauthorizedAccessException("O arquivo de baseline não é confiável.");
+
+            var observed = await ReadTransactionRecordAsync(path, ct);
+            if (observed == null || observed.TransactionId != expected.TransactionId ||
+                !JsonElement.DeepEquals(JsonSerializer.SerializeToElement(expected), JsonSerializer.SerializeToElement(observed)))
+                throw new IOException("O conteúdo gravado não corresponde à captura de recuperação.");
         }
 
         private async Task<TransactionDto?> LoadTransactionAsync(string transactionId, CancellationToken ct)

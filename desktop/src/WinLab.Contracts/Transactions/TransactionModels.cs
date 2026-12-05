@@ -180,6 +180,22 @@ namespace WinLab.Contracts.Transactions
         [JsonPropertyName("targetUserSid")]
         public string? TargetUserSid { get; set; }
 
+        [JsonPropertyName("machineBinding")]
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? MachineBinding { get; set; }
+
+        [JsonPropertyName("recoveryIntent")]
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public PolicyDesiredState? RecoveryIntent { get; set; }
+
+        [JsonPropertyName("recoveryOrder")]
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public long? RecoveryOrder { get; set; }
+
+        [JsonPropertyName("recoveryDigest")]
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? RecoveryDigest { get; set; }
+
         [JsonPropertyName("failedPolicyId")]
         public string? FailedPolicyId { get; set; }
 
