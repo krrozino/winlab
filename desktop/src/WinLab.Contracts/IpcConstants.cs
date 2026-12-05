@@ -33,6 +33,7 @@ namespace WinLab.Contracts
         public const string ActionApplyTransaction = "policy.apply_transaction";
         public const string ActionRollbackTransaction = "policy.rollback_transaction";
         public const string ActionQueryTransactionStatus = "policy.query_status";
+        public const string ActionQueryRecoveryHistory = "policy.query_recovery_history";
 
         // Ações Mutáveis Legadas (Fase Fundação — Bloqueadas por PRIVILEGED_EXECUTOR_DISABLED)
         public const string ActionApplyPolicies = "policy.apply";
@@ -68,6 +69,7 @@ namespace WinLab.Contracts
             ActionApplyTransaction,
             ActionRollbackTransaction,
             ActionQueryTransactionStatus,
+            ActionQueryRecoveryHistory,
             ActionApplyPolicies,
             ActionRollbackPolicies
         };

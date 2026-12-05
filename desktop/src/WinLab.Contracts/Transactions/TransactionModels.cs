@@ -180,6 +180,10 @@ namespace WinLab.Contracts.Transactions
         [JsonPropertyName("targetUserSid")]
         public string? TargetUserSid { get; set; }
 
+        [JsonPropertyName("machineBinding")]
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? MachineBinding { get; set; }
+
         [JsonPropertyName("failedPolicyId")]
         public string? FailedPolicyId { get; set; }
 

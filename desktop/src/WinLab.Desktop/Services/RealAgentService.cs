@@ -35,6 +35,7 @@ namespace WinLab.Desktop.Services
         private readonly AdminPolicyJournal? _protectedTransactions;
         private readonly ExpansionIpc _expansion;
         private readonly AdminIpc _administration;
+        private readonly IAdminAccountStore _accounts;
         private readonly bool _isWindows;
 
         public RealAgentService(
@@ -61,8 +62,8 @@ namespace WinLab.Desktop.Services
                 _protectedTransactions = new AdminPolicyJournal(_catalog, _registry, _hiveManager);
             _localEngine = new TransactionEngine(_catalog, _registry, _hiveManager, txDir, createDirectory: _protectedTransactions == null);
             _expansion = new ExpansionIpc(_registry, _scanner, protectExternal: true);
-            var accountStore = new WindowsAdminAccountStore(_registry, ExecutorInstallTrust.IsAdministrationStoreProtected);
-            _administration = AdminIpc.ForWindows(accountStore, _registry, _hiveManager, _scanner);
+            _accounts = new WindowsAdminAccountStore(_registry, ExecutorInstallTrust.IsAdministrationStoreProtected);
+            _administration = AdminIpc.ForWindows(_accounts, _registry, _hiveManager, _scanner);
         }
 
         public async Task<IpcResponse<object>> HandleRequestAsync(string rawJson)
@@ -120,18 +121,8 @@ namespace WinLab.Desktop.Services
 
                 if (ExpansionRequest.IsAction(action))
                 {
-                    bool trusted = _isWindows && ExecutorInstallTrust.FindInstalledExecutor() != null
-                        && ExecutorInstallTrust.IsPolicyStoreProtected()
-                        && WindowsAdminDiagnostics.QueryManagement().Status == "NotDetected";
-                    return await _expansion.HandleAsync(id, action, root, trusted, async () =>
-                    {
-                        if (!trusted)
-                            return IpcResponse<object>.Fail(id, ExecutorInstallTrust.ReadOnlyMessage, "TRUSTED_EXECUTOR_REQUIRED");
-                        var response = _executorClient is ElevatedExecutorClient executor
-                            ? await executor.HandleRequestAsync(rawJson, freshElevation: true)
-                            : await _executorClient.HandleRequestAsync(rawJson);
-                        return EnsureReplyToId(response, id);
-                    });
+                    // This candidate only changes a catalog policy scoped to a standard user.
+                    return await _expansion.HandleAsync(id, action, root, canWrite: false);
                 }
 
                 switch (action)
@@ -171,15 +162,8 @@ namespace WinLab.Desktop.Services
                     {
                         if (!_isWindows)
                         {
-                            return IpcResponse<object>.Ok(id, new
-                            {
-                                transactionId = Guid.NewGuid().ToString(),
-                                timestamp = DateTime.UtcNow.ToString("o"),
-                                registryBaselinePath = "/var/log/winlab/baseline",
-                                appLockerBaselinePath = "/var/log/winlab/applocker.xml",
-                                success = true,
-                                message = "Baseline simulado registrado com sucesso."
-                            });
+                            return IpcResponse<object>.Fail(id, "A captura real das políticas está disponível somente no Windows.",
+                                "PLATFORM_NOT_SUPPORTED");
                         }
 
                         var delegated = await _executorClient.HandleRequestAsync(rawJson);
@@ -293,8 +277,14 @@ namespace WinLab.Desktop.Services
                             : IpcResponse<object>.Fail(id, res.Error ?? res.Message, "ROLLBACK_FAILED", res);
                     }
 
+                    case IpcConstants.ActionQueryRecoveryHistory:
+                        return await QueryRecoveryHistoryAsync(id, root, single: false);
+
                     case IpcConstants.ActionQueryTransactionStatus:
                     {
+                        if (_protectedTransactions != null)
+                            return await QueryRecoveryHistoryAsync(id, root, single: true);
+
                         string? txId = null;
                         if (root.TryGetProperty("payload", out var payloadProp) &&
                             payloadProp.ValueKind == JsonValueKind.Object &&
@@ -318,8 +308,7 @@ namespace WinLab.Desktop.Services
                         TransactionDto? tx;
                         try
                         {
-                            tx = _protectedTransactions == null ? await _localEngine.GetTransactionAsync(txId)
-                                : (await _protectedTransactions.FindAsync(txId))?.Transaction;
+                            tx = await _localEngine.GetTransactionAsync(txId);
                         }
                         catch (InvalidOperationException)
                         {
@@ -612,6 +601,30 @@ namespace WinLab.Desktop.Services
                 summary = new { pass, warn, block },
                 readinessMessage = message
             };
+        }
+
+        private async Task<IpcResponse<object>> QueryRecoveryHistoryAsync(string id, JsonElement root, bool single)
+        {
+            if (!RecoveryHistory.TryReadScope(root, single, out var targetSid, out var transactionId))
+                return RecoveryHistory.InvalidScope(id);
+
+            if (_protectedTransactions == null ||
+                !ExecutorInstallTrust.CheckInstalledExecutor(requireLocalAccount: true).Trusted ||
+                !ExecutorInstallTrust.IsAdministrationStoreProtected())
+                return RecoveryHistory.Unavailable(id);
+
+            try
+            {
+                if (!RecoveryHistory.IsStandardTarget(_accounts.Read(), targetSid!))
+                    return RecoveryHistory.InvalidScope(id);
+
+                return RecoveryHistory.Project(id, await _protectedTransactions.ReadAsync(default), targetSid!, transactionId);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or
+                System.Security.SecurityException or JsonException or System.ComponentModel.Win32Exception)
+            {
+                return RecoveryHistory.Unavailable(id);
+            }
         }
 
         private static IpcResponse<object> EnsureReplyToId(IpcResponse<object> response, string expectedReplyToId)

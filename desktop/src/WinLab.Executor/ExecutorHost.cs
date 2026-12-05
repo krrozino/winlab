@@ -36,6 +36,8 @@ namespace WinLab.Executor
         private readonly AdminPolicyJournal? _protectedTransactions;
         private readonly ExpansionIpc _expansion;
         private readonly AdminIpc _administration;
+        private readonly IAdminAccountStore _baselineAccounts;
+        private readonly bool _hasSyntheticBaselineDependencies;
 
         [DllImport("kernel32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
@@ -49,12 +51,14 @@ namespace WinLab.Executor
             IPolicyCatalog? catalog = null,
             IRegistryService? registry = null,
             IUserHiveManager? hiveManager = null,
-            TransactionEngine? engine = null)
+            TransactionEngine? engine = null,
+            IAdminAccountStore? baselineAccounts = null)
         {
             _pipeName = pipeName ?? throw new ArgumentNullException(nameof(pipeName));
             _sessionToken = sessionToken ?? throw new ArgumentNullException(nameof(sessionToken));
             _parentPid = parentPid;
             _hasCustomScanner = scanner != null;
+            _hasSyntheticBaselineDependencies = engine != null && baselineAccounts != null;
             _scanner = scanner ?? new WindowsScanner();
             _catalog = catalog ?? new PolicyCatalog();
             _registry = registry ?? (OperatingSystem.IsWindows() ? new Services.WindowsRegistryService() : new InMemoryRegistryService());
@@ -64,6 +68,7 @@ namespace WinLab.Executor
             _engine = engine ?? new TransactionEngine(_catalog, _registry, _hiveManager, createDirectory: _protectedTransactions == null);
             _expansion = new ExpansionIpc(_registry, _scanner, protectExternal: true);
             var accountStore = new WindowsAdminAccountStore(_registry, ExecutorInstallTrust.IsAdministrationStoreProtected);
+            _baselineAccounts = baselineAccounts ?? accountStore;
             var provisioner = new Services.LocalAccountProvisioner(_registry, accountStore);
             _administration = AdminIpc.ForWindows(provisioner, _registry, _hiveManager, _scanner);
         }
@@ -205,16 +210,8 @@ namespace WinLab.Executor
 
                 if (ExpansionRequest.IsAction(action))
                 {
-                    bool canWrite = false;
-                    if (OperatingSystem.IsWindows())
-                    {
-                        using var identity = WindowsIdentity.GetCurrent();
-                        canWrite = new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator)
-                            && ExecutorInstallTrust.IsPolicyStoreProtected()
-                            && WindowsAdminDiagnostics.QueryManagement().Status == "NotDetected";
-                    }
                     return JsonSerializer.Serialize(await _expansion.HandleAsync(id, action, root,
-                        canWrite, ct: cancellationToken));
+                        canWrite: false, ct: cancellationToken));
                 }
 
                 switch (action)
@@ -228,18 +225,7 @@ namespace WinLab.Executor
 
                     case IpcConstants.ActionCreateBaseline:
                     {
-                        string txId = Guid.NewGuid().ToString();
-                        var baseline = new
-                        {
-                            transactionId = txId,
-                            timestamp = DateTime.UtcNow.ToString("o"),
-                            registryBaselinePath = @"C:\ProgramData\WinLab\Backups\Registry-Baseline-" + DateTime.UtcNow.ToString("yyyyMMdd-HHmmss"),
-                            appLockerBaselinePath = @"C:\ProgramData\WinLab\Backups\AppLocker-Baseline-" + DateTime.UtcNow.ToString("yyyyMMdd-HHmmss") + ".xml",
-                            success = true,
-                            message = "Baseline inicial capturado e registrado com sucesso no host elevado."
-                        };
-                        var resp = IpcResponse<object>.Ok(id, baseline);
-                        return JsonSerializer.Serialize(resp);
+                        return JsonSerializer.Serialize(await CaptureInitialBaselineAsync(id, root, cancellationToken));
                     }
 
                     case IpcConstants.ActionGetEnvironment:
@@ -528,8 +514,14 @@ namespace WinLab.Executor
                         }
                     }
 
+                    case IpcConstants.ActionQueryRecoveryHistory:
+                        return JsonSerializer.Serialize(await QueryRecoveryHistoryAsync(id, root, single: false, cancellationToken));
+
                     case IpcConstants.ActionQueryTransactionStatus:
                     {
+                        if (_protectedTransactions != null || _hasSyntheticBaselineDependencies)
+                            return JsonSerializer.Serialize(await QueryRecoveryHistoryAsync(id, root, single: true, cancellationToken));
+
                         string? txId = null;
                         if (root.TryGetProperty("payload", out var statusPayload) && statusPayload.ValueKind == JsonValueKind.Object)
                         {
@@ -548,9 +540,7 @@ namespace WinLab.Executor
                         TransactionDto? txRecord;
                         try
                         {
-                            txRecord = _protectedTransactions == null
-                                ? await _engine.GetTransactionAsync(txId, cancellationToken)
-                                : (await _protectedTransactions.FindAsync(txId, cancellationToken))?.Transaction;
+                            txRecord = await _engine.GetTransactionAsync(txId, cancellationToken);
                         }
                         catch (Exception ex) when (IsProtectedTransactionFailure(ex))
                         {
@@ -577,6 +567,91 @@ namespace WinLab.Executor
             }
         }
 
+        private async Task<IpcResponse<object>> QueryRecoveryHistoryAsync(string id, JsonElement root, bool single, CancellationToken ct)
+        {
+            if (!RecoveryHistory.TryReadScope(root, single, out var targetSid, out var transactionId))
+                return RecoveryHistory.InvalidScope(id);
+
+            try
+            {
+                if (_hasSyntheticBaselineDependencies)
+                {
+                    var records = (await _engine.ListTransactionsAsync(ct)).Select(tx => new AdminPolicyRecord(_engine, tx)).ToArray();
+                    return Project(new AdminPolicyHistory(records, true));
+                }
+
+                return await WithProtectedTransactionAsync(async store => Project(await store.ReadAsync(ct)));
+            }
+            catch (Exception ex) when (IsProtectedTransactionFailure(ex))
+            {
+                return RecoveryHistory.Unavailable(id);
+            }
+
+            IpcResponse<object> Project(AdminPolicyHistory history) =>
+                RecoveryHistory.IsStandardTarget(_baselineAccounts.Read(), targetSid!)
+                    ? RecoveryHistory.Project(id, history, targetSid!, transactionId)
+                    : RecoveryHistory.InvalidScope(id);
+        }
+
+        private async Task<IpcResponse<object>> CaptureInitialBaselineAsync(string id, JsonElement root, CancellationToken ct)
+        {
+            if (root.GetProperty("type").GetString() != "command" ||
+                !root.TryGetProperty("payload", out var payload) || payload.ValueKind != JsonValueKind.Object ||
+                payload.EnumerateObject().GroupBy(property => property.Name, StringComparer.Ordinal).Any(group =>
+                    group.Count() != 1 || group.Key is not ("studentUser" or "adminUser" or "targetUserSid" or "presetId")) ||
+                !payload.TryGetProperty("studentUser", out var student) || student.ValueKind != JsonValueKind.String ||
+                !payload.TryGetProperty("adminUser", out var admin) || admin.ValueKind != JsonValueKind.String ||
+                !payload.TryGetProperty("targetUserSid", out var sid) || sid.ValueKind != JsonValueKind.String ||
+                !SecurityValidator.ValidateAccountNames(student.GetString(), admin.GetString()).IsValid ||
+                !AdminRequest.IsLocalSid(sid.GetString()!) || !SecurityValidator.ValidateTargetUserSid(sid.GetString()).IsValid)
+                return IpcResponse<object>.Fail(id, "Selecione uma conta padrão local existente e uma conta administrativa distinta.",
+                    "BASELINE_SCOPE_INVALID");
+
+            try
+            {
+                var receipt = _hasSyntheticBaselineDependencies
+                    ? await CaptureAsync(_engine)
+                    : await WithProtectedTransactionAsync(store => CaptureAsync(store.OpenForInitialBaseline()));
+
+                return IpcResponse<object>.Ok(id, new
+                {
+                    transactionId = receipt.Id,
+                    timestamp = receipt.CapturedAt.ToString("o"),
+                    captureScope = "UserCatalogRegistry",
+                    registryEntryCount = receipt.EntryCount,
+                    success = true,
+                    message = "Cópia inicial das políticas do Registro gravada e relida. Cada alteração gera sua própria cópia de recuperação."
+                });
+            }
+            catch (Exception ex) when (IsProtectedTransactionFailure(ex))
+            {
+                return IpcResponse<object>.Fail(id, "Não foi possível gravar e confirmar a cópia inicial das políticas. Confira as contas e o perfil do aluno antes de tentar novamente.",
+                    "BASELINE_UNVERIFIED");
+            }
+
+            Task<(string Id, DateTime CapturedAt, int EntryCount)> CaptureAsync(TransactionEngine engine)
+            {
+                ct.ThrowIfCancellationRequested();
+                var accounts = _baselineAccounts.Read();
+                var target = FindAccount(student.GetString()!);
+                var administrator = FindAccount(admin.GetString()!);
+                if (!accounts.Complete || target is not { Enabled: true, Protected: false, PrivilegeClassification: "StandardUser" } ||
+                    administrator is not { Enabled: true, PrivilegeClassification: "Administrator" } ||
+                    !string.Equals(target.Sid, sid.GetString(), StringComparison.OrdinalIgnoreCase) ||
+                    string.IsNullOrEmpty(administrator.Sid) || string.Equals(administrator.Sid, target.Sid, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException("A conta padrão e a conta administrativa não foram confirmadas.");
+
+                return engine.CaptureVerifiedInitialBaselineAsync(target.Sid!, ct);
+
+                AdminAccountDto? FindAccount(string name)
+                {
+                    var matches = accounts.Accounts.Where(account => string.Equals(account.Name, name.Trim(),
+                        StringComparison.OrdinalIgnoreCase)).Take(2).ToArray();
+                    return matches.Length == 1 ? matches[0] : null;
+                }
+            }
+        }
+
         private async Task<T> WithProtectedTransactionAsync<T>(Func<AdminPolicyJournal, Task<T>> operation)
         {
             if (_protectedTransactions == null || !IsCurrentProcessElevated() ||
@@ -590,7 +665,8 @@ namespace WinLab.Executor
         }
 
         private static bool IsProtectedTransactionFailure(Exception ex) => ex is IOException or InvalidOperationException or
-            UnauthorizedAccessException or System.Security.SecurityException or JsonException or WaitHandleCannotBeOpenedException;
+            UnauthorizedAccessException or System.Security.SecurityException or JsonException or WaitHandleCannotBeOpenedException
+            or System.ComponentModel.Win32Exception;
 
         private static string ProtectedTransactionError(string id) => JsonSerializer.Serialize(IpcResponse<object>.Fail(id,
             "O WinLab não confirmou autorização, histórico ou estado atual da transação. Consulte a Central Administrativa.",

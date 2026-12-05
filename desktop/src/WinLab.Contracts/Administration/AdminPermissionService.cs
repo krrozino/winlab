@@ -17,7 +17,8 @@ public sealed class AdminPermissionService(
     IPolicyCatalog catalog, IRegistryService registry, IUserHiveManager hives, IAdminPolicyJournal journal,
     IAdminAccountStore accounts, Func<AdminManagementDto> management,
     Func<IPolicyHandler, (bool Supported, string Detail)> capability, ExpansionEngine expansion,
-    Func<CancellationToken, Task<ExpansionStatus>>? appLocker = null, Func<bool>? expansionStoreTrusted = null)
+    Func<CancellationToken, Task<ExpansionStatus>>? appLocker = null, Func<bool>? expansionStoreTrusted = null,
+    bool userPoliciesOnly = false)
 {
     private const string AllowLimit = "Permitir restaura a configuração anterior sem bloqueio WinLab. Outras políticas e permissões do Windows ainda se aplicam.";
     private const string ObservationLimit = "O registro confirma a configuração observada. O efeito para o usuário ou aplicativo precisa ser verificado em sessão.";
@@ -36,7 +37,8 @@ public sealed class AdminPermissionService(
             ct.ThrowIfCancellationRequested();
             definitions.Add(Inspect(policy, policy.Scope == PolicyScope.User ? target : null, environment, history, canWrite).Permission);
         }
-        bool canWriteExpansion = authorized && environment.Status == "NotDetected" && expansionStoreTrusted?.Invoke() == true;
+        bool canWriteExpansion = !userPoliciesOnly && authorized && environment.Status == "NotDetected" &&
+            expansionStoreTrusted?.Invoke() == true;
         foreach (string expansionTarget in new[] { "chrome", "edge", "usb", "apps" })
             definitions.Add(await InspectExpansionAsync(expansionTarget, environment, canWriteExpansion, ct));
         return new(target, environment, definitions, canWrite || canWriteExpansion);
@@ -68,7 +70,10 @@ public sealed class AdminPermissionService(
                     { Protected: false, PrivilegeClassification: "StandardUser" }))
                 return false;
             var observed = Capture(policy, sid);
-            if (LatestRecord(policy, sid, history, observed)?.Transaction.TransactionId != transaction.TransactionId)
+            if (LatestRecord(policy, sid, history, observed) is not { } latest ||
+                latest.Transaction.TransactionId != transaction.TransactionId ||
+                !latest.Engine.IsBoundToThisMachine(transaction) ||
+                (userPoliciesOnly && RecoveryHistory.HasLaterChange(transaction, policy.PolicyId, history)))
                 return false;
             bool matches = AppliedState(action) switch
             {
@@ -196,7 +201,9 @@ public sealed class AdminPermissionService(
         var record = inconclusive ? null : LatestRecord(policy, target?.Sid, history, observed);
         bool committed = record?.Transaction.Status == TransactionStatus.Committed;
         bool owned = history.Complete && committed && IsBlockedRecord(record!.Transaction, policy) && Equal(observed, blocked);
-        SettingsValue[]? baseline = owned && EligibleRollback(record!.Transaction, policy)
+        SettingsValue[]? baseline = owned && EligibleRollback(record!.Transaction, policy) &&
+            record.Engine.IsBoundToThisMachine(record.Transaction) &&
+            (!userPoliciesOnly || !RecoveryHistory.HasLaterChange(record.Transaction, policy.PolicyId, history))
             ? BaselineFor(record.Transaction, policy) : null;
         if (owned && baseline == null)
             limits.Add("O baseline encontrado não confirma todos os valores necessários para restaurar esta política.");
@@ -209,7 +216,9 @@ public sealed class AdminPermissionService(
         var state = inconclusive ? new AdminPermissionStateDto("Inconclusive", "Inconclusive", "NotVerified", null, limits.Last()) :
             DescribeState(observed, blocked, origin);
         var intents = new List<string> { "Preserve" };
-        bool eligibleTarget = policy.Scope == PolicyScope.Machine || target is { Protected: false, PrivilegeClassification: "StandardUser" };
+        bool eligibleTarget = policy.Scope == PolicyScope.User
+            ? target is { Protected: false, PrivilegeClassification: "StandardUser" }
+            : !userPoliciesOnly && policy.Scope == PolicyScope.Machine;
         if (canWrite && supported && eligibleTarget && !inconclusive)
         {
             if (!anyValue && record == null) intents.Add("Block");

@@ -5,6 +5,7 @@ using System.Linq;
 using System.Runtime.Versioning;
 using System.Security;
 using System.Security.AccessControl;
+using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Threading;
 using System.Threading.Tasks;
@@ -46,7 +47,11 @@ public sealed class AdminPolicyJournal(IPolicyCatalog catalog, IRegistryService 
         return records.Length == 1 ? records[0] : null;
     }
 
-    public TransactionEngine OpenForWrite()
+    public TransactionEngine OpenForWrite() => OpenForWrite(includeStandardReaders: true);
+
+    public TransactionEngine OpenForInitialBaseline() => OpenForWrite(includeStandardReaders: false);
+
+    private TransactionEngine OpenForWrite(bool includeStandardReaders)
     {
         if (!OperatingSystem.IsWindows() || !CanWrite)
             throw new InvalidOperationException("O diretório de baselines administrativos não é confiável.");
@@ -66,7 +71,7 @@ public sealed class AdminPolicyJournal(IPolicyCatalog catalog, IRegistryService 
         }
 
         if (!IsProtectedDirectory(JournalPath)) throw new InvalidOperationException("O Windows não confirmou o diretório protegido de baselines.");
-        return Engine(JournalPath, OpenProtectedRecord);
+        return Engine(JournalPath, (path, mode) => OpenProtectedRecord(path, mode, includeStandardReaders));
     }
 
     public async Task<AdminPolicyHistory> ReadAsync(CancellationToken ct)
@@ -88,7 +93,7 @@ public sealed class AdminPolicyJournal(IPolicyCatalog catalog, IRegistryService 
     {
         if (!Directory.Exists(path)) return !File.Exists(path);
         if (!IsProtectedDirectory(parent) || !IsProtectedDirectory(path)) return false;
-        var engine = Engine(path, OpenProtectedRecord);
+        var engine = Engine(path, (file, mode) => OpenProtectedRecord(file, mode, includeStandardReaders: true));
         try
         {
             foreach (string file in Directory.EnumerateFiles(path, "*.json"))
@@ -111,11 +116,20 @@ public sealed class AdminPolicyJournal(IPolicyCatalog catalog, IRegistryService 
     [SupportedOSPlatform("windows")]
     private TransactionEngine Engine(string path, Func<string, FileMode, Stream> writer) =>
         new(catalog, registry, hives, path, createDirectory: false, protectedRecordWriter: writer,
-            verifyProtectedRecord: ExecutorInstallTrust.IsProtectedPath);
+            verifyProtectedRecord: ExecutorInstallTrust.IsProtectedPath, readMachineBinding: ReadMachineBinding,
+            userPoliciesOnly: true);
 
-    [SupportedOSPlatform("windows")]
-    private static Stream OpenProtectedRecord(string path, FileMode mode)
+    private string? ReadMachineBinding()
     {
+        var raw = registry.GetValue(RegistryHiveType.LocalMachine, @"SOFTWARE\Microsoft\Cryptography", "MachineGuid") as string;
+        return Guid.TryParse(raw, out var id) && id != Guid.Empty
+            ? Convert.ToHexString(SHA256.HashData(id.ToByteArray()))
+            : null;
+    }
+
+    private static Stream OpenProtectedRecord(string path, FileMode mode, bool includeStandardReaders)
+    {
+        if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException();
         var administrators = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
         var system = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
         var authenticated = new SecurityIdentifier(WellKnownSidType.AuthenticatedUserSid, null);
@@ -124,7 +138,8 @@ public sealed class AdminPolicyJournal(IPolicyCatalog catalog, IRegistryService 
         security.SetOwner(administrators);
         security.AddAccessRule(new FileSystemAccessRule(administrators, FileSystemRights.FullControl, AccessControlType.Allow));
         security.AddAccessRule(new FileSystemAccessRule(system, FileSystemRights.FullControl, AccessControlType.Allow));
-        security.AddAccessRule(new FileSystemAccessRule(authenticated, FileSystemRights.Read, AccessControlType.Allow));
+        if (includeStandardReaders)
+            security.AddAccessRule(new FileSystemAccessRule(authenticated, FileSystemRights.Read, AccessControlType.Allow));
         return new FileInfo(path).Create(mode, FileSystemRights.Write, FileShare.None, 4096, FileOptions.None, security);
     }
 

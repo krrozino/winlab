@@ -33,7 +33,7 @@ public sealed class AdminIpc(AdminAccountService accounts, WindowsAdminDiagnosti
         var appLocker = new AppLockerAudit(registry, new WindowsAppLocker(scanner));
         var service = new AdminPermissionService(catalog, registry, new NonElevatedUserHiveReader(), journal, accountStore,
             WindowsAdminDiagnostics.QueryManagement, capabilities.Query, expansion, appLocker.QueryAsync,
-            ExecutorInstallTrust.IsPolicyStoreProtected);
+            ExecutorInstallTrust.IsPolicyStoreProtected, userPoliciesOnly: true);
         return new(new AdminAccountService(accountStore, WindowsAdminDiagnostics.QueryManagement),
             new WindowsAdminDiagnostics(registry), service);
     }

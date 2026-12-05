@@ -39,7 +39,7 @@ namespace WinLab.Executor.Services
             };
         }
 
-        private static RegistryValueType FromWin32Kind(RegistryValueKind kind)
+        private static RegistryValueType? FromWin32Kind(RegistryValueKind kind)
         {
             return kind switch
             {
@@ -49,7 +49,7 @@ namespace WinLab.Executor.Services
                 RegistryValueKind.Binary => RegistryValueType.Binary,
                 RegistryValueKind.MultiString => RegistryValueType.MultiString,
                 RegistryValueKind.QWord => RegistryValueType.QWord,
-                _ => RegistryValueType.DWord
+                _ => null
             };
         }
 
