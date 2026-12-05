@@ -14,7 +14,7 @@ import { validateAccountsSafety } from "@/lib/validation";
 import { readPreflightSnapshot, type PreflightSnapshotWithMessage } from "./machine-data-session";
 import { hasCurrentRealPreflight, isCurrentRealInventory } from "./diagnostic-provenance";
 import { useDiagnosticClock } from "./use-diagnostic-clock";
-import { getConfirmedBaselineTarget, readBaselineReceipt } from "./baseline-receipt";
+import { getConfirmedAdminUser, getConfirmedBaselineTarget, readBaselineReceipt } from "./baseline-receipt";
 import { getEligibleTargetUsers } from "./policy-state-machine";
 
 export function requestWizardPreflight(
@@ -260,6 +260,11 @@ export function FirstRunWizard({
       return false;
     }
 
+    if (mode === "Real" && !getConfirmedAdminUser(inventory?.localUsers, adminUser)) {
+      setAccountValidationError("Informe uma conta administradora local habilitada que conste no inventário confirmado.");
+      return false;
+    }
+
     // Check Administrator Immunity Rule against scanned inventory
     if (inventory && inventory.localUsers) {
       const selectedStudentObj = inventory.localUsers.find(
@@ -292,13 +297,18 @@ export function FirstRunWizard({
   async function handleConfirmAndInitialize() {
     if (!canCommitBaseline) return;
     if (mode === "Real" && !hasCurrentRealPreflight(preflightData, inventory)) return;
+    const confirmedAdmin = mode === "Real" ? getConfirmedAdminUser(inventory?.localUsers, adminUser) : undefined;
+    if (mode === "Real" && !confirmedAdmin) {
+      setPreflightError("A conta administradora não consta como habilitada no inventário confirmado. Volte às contas e atualize a leitura.");
+      return;
+    }
     setIsCreatingBaseline(true);
     setPreflightError(null);
 
     try {
       const res = await sendIpc<BaselineCreationResultDto>(IPC_CONSTANTS.ACTION_CREATE_BASELINE, mode === "Real" ? {
         studentUser: realBaselineTarget?.name,
-        adminUser: adminUser.trim(),
+        adminUser: confirmedAdmin?.name ?? adminUser.trim(),
         targetUserSid: realBaselineTarget?.sid
       } : { studentUser, adminUser, presetId: selectedPresetId });
 

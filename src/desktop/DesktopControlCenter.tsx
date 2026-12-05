@@ -12,12 +12,13 @@ import type {
   PolicyItemDto,
   PolicyStateSummaryDto,
   RollbackResultDto,
+  TransactionStatus,
   UpdateStatusDto
 } from "@/desktop/contracts";
 import { ACCOUNT_PASSWORD_ERROR, hasMatchingAccountCreateCredential } from "./account-create-credential";
-import { getConfirmedBaselineTarget, readBaselineReceipt, type BaselineReceipt } from "./baseline-receipt";
+import { getConfirmedAdminUser, getConfirmedBaselineTarget, listConfirmedAdminUsers, readBaselineReceipt, type BaselineReceipt } from "./baseline-receipt";
 import { hasCurrentRealPolicySummary, hasCurrentRealPreflight } from "./diagnostic-provenance";
-import { readRecoveryHistory, readRecoveryTransaction, type RecoveryTransaction } from "./recovery-history";
+import { isRecoveryReviewable, readRecoveryHistory, readRecoveryTransaction, recoveryStatusLabel, type RecoveryTransaction } from "./recovery-history";
 import { IPC_CONSTANTS } from "@/desktop/contracts";
 import type { PreflightSnapshotWithMessage } from "@/desktop/machine-data-session";
 import {
@@ -1030,7 +1031,7 @@ export function DesktopControlCenter({
       permission: AdminPreviewPermission,
       intent: AdminPermissionIntent,
       elevatedRead = false,
-      recovery?: Pick<SessionTransactionEntry, "transactionId" | "targetUserSid">
+      recovery?: Pick<SessionTransactionEntry, "transactionId" | "targetUserSid"> & { status?: TransactionStatus }
     ) => {
       const lifetime = recovery ? recoveryLifetime.current?.signal : modeLifetime.current?.signal;
       if ((!adminCapabilities.permissions && !recovery) || !adminSessionRef.current) return;
@@ -1069,7 +1070,8 @@ export function DesktopControlCenter({
             preview: res.data,
             permission,
             elevatedReadUsed: elevatedRead,
-            canWrite: adminPermissionsData?.canWrite ?? true
+            canWrite: adminPermissionsData?.canWrite ?? true,
+            recoveryStatus: recovery?.status
           });
         } else {
           setFeedback({
@@ -1099,7 +1101,7 @@ export function DesktopControlCenter({
       null;
     if (!perm) return;
     await handleSelectAdminIntent(perm, preview.intent, true, preview.transactionId
-      ? { transactionId: preview.transactionId, targetUserSid: preview.target?.sid ?? undefined }
+      ? { transactionId: preview.transactionId, targetUserSid: preview.target?.sid ?? undefined, status: adminPermPreview.recoveryStatus }
       : undefined);
   }, [adminPermPreview, adminPermissionsData, handleSelectAdminIntent]);
 
@@ -1121,6 +1123,19 @@ export function DesktopControlCenter({
     const setApplyBusy = isRecovery ? setRecoveryBusy : setBusy;
     setApplyBusy(true);
     try {
+      if (isRecovery) {
+        const check = await sendIpc(IPC_CONSTANTS.ACTION_QUERY_TRANSACTION_STATUS, { targetUserSid: preview.target?.sid, transactionId: preview.transactionId });
+        if (lifetime.aborted) return;
+        const current = check.success ? readRecoveryTransaction(check.data) : null;
+        if (!current || current.transactionId.toLowerCase() !== preview.transactionId?.toLowerCase() ||
+            !adminPermPreview.recoveryStatus || current.status !== adminPermPreview.recoveryStatus ||
+            !current.policyIds.includes(preview.permissionId)) {
+          setAdminPermPreview(null);
+          setRecoveryHistoryAttempt((attempt) => attempt + 1);
+          setFeedback({ tone: "error", message: check.error || "O estado da transação mudou ou não foi confirmado. Nenhuma restauração foi aplicada; revise o histórico atualizado." });
+          return;
+        }
+      }
       const payload = buildAdminPermissionApplyPayload(preview);
       const res = await sendIpc<AdminPermissionResultDto>(ADMIN_IPC_ACTIONS.PERMISSIONS_APPLY, payload);
       if (lifetime.aborted) return;
@@ -1297,7 +1312,7 @@ export function DesktopControlCenter({
       }];
     });
   }
-  async function reviewRecovery(transactionId: string, permission: AdminPreviewPermission) {
+  async function reviewRecovery(transactionId: string, permission: AdminPreviewPermission, listedStatus: TransactionStatus) {
     const lifetime = recoveryLifetime.current?.signal;
     if (!lifetime || lifetime.aborted || !recoverySid || recoveryBusy || busy) return;
     setFeedback(null);
@@ -1307,19 +1322,21 @@ export function DesktopControlCenter({
       if (lifetime.aborted) return;
       const confirmed = response.success ? readRecoveryTransaction(response.data) : null;
       if (confirmed?.transactionId.toLowerCase() !== transactionId.toLowerCase() ||
-          confirmed.status !== "Committed" || !confirmed.policyIds.includes(permission.id)) {
-        setFeedback({ tone: "error", message: response.error || "O executor não confirmou a transação para esta política e conta." });
+          !isRecoveryReviewable(confirmed.status) || confirmed.status !== listedStatus || !confirmed.policyIds.includes(permission.id)) {
+        setRecoveryHistoryAttempt((attempt) => attempt + 1);
+        setFeedback({ tone: "error", message: response.error || "O executor não confirmou a transação, o estado listado e a política desta conta. O histórico foi atualizado." });
         return;
       }
-      await handleSelectAdminIntent(permission, "Restore", false, { transactionId, targetUserSid: recoverySid });
+      await handleSelectAdminIntent(permission, "Restore", false, { transactionId, targetUserSid: recoverySid, status: confirmed.status });
     } catch (error) {
       if (!lifetime.aborted) setFeedback({ tone: "error", message: (error as Error).message });
     } finally {
       if (!lifetime.aborted) setRecoveryBusy(false);
     }
   }
+  const confirmedBaselineAdmin = mode === "Real" ? getConfirmedAdminUser(inventory?.localUsers, config.adminUser) : undefined;
   const canCreateBaseline = canOperateAgent && (mode === "Demo" || (
-    !isScanning && Boolean(realBaselineTarget?.sid) &&
+    !isScanning && Boolean(realBaselineTarget?.sid) && Boolean(confirmedBaselineAdmin) &&
     hasCurrentRealPreflight(preflightData, inventory) &&
     evaluateBaselineCommitEligibility(true, preflightData?.status).canCommit
   ));
@@ -1330,7 +1347,7 @@ export function DesktopControlCenter({
     if (!canCreateBaseline) {
       setFeedback({
         tone: "error",
-        message: "Confirme o inventário, o pré-voo e a conta de Aluno antes de capturar a baseline."
+        message: "Confirme o inventário, o pré-voo, a conta de Aluno e uma conta administradora habilitada antes de capturar a baseline."
       });
       return;
     }
@@ -1340,7 +1357,7 @@ export function DesktopControlCenter({
     try {
       const res = await sendIpc<BaselineCreationResultDto>(IPC_CONSTANTS.ACTION_CREATE_BASELINE, {
         studentUser: realBaselineTarget?.name || selectedUser?.name || config.studentUser,
-        adminUser: config.adminUser,
+        adminUser: mode === "Real" ? confirmedBaselineAdmin?.name ?? "" : config.adminUser,
         ...(realBaselineTarget?.sid ? { targetUserSid: realBaselineTarget.sid } : {})
       });
       if (lifetime.aborted) return;
@@ -1356,7 +1373,7 @@ export function DesktopControlCenter({
     } finally {
       if (!lifetime.aborted) setBaselineBusy(false);
     }
-  }, [canCreateBaseline, sendIpc, mode, realBaselineTarget, selectedUser?.name, config.studentUser, config.adminUser]);
+  }, [canCreateBaseline, sendIpc, mode, realBaselineTarget, confirmedBaselineAdmin, selectedUser?.name, config.studentUser, config.adminUser]);
 
   const discardPendingChanges = useCallback(() => {
     setPendingPolicies({});
@@ -2824,6 +2841,22 @@ export function DesktopControlCenter({
                   {busy || recoveryBusy ? "Ocupado…" : "Capturar baseline"}
                 </button>
               </div>
+              {mode === "Real" && (
+                <div className="wl-field">
+                  <label htmlFor="baseline-admin-select">Conta administradora confirmada</label>
+                  <select
+                    id="baseline-admin-select"
+                    value={confirmedBaselineAdmin?.name ?? ""}
+                    disabled={busy || recoveryBusy}
+                    onChange={(event) => setConfig({ ...config, adminUser: event.target.value })}
+                  >
+                    <option value="" disabled>Selecione uma conta administradora habilitada</option>
+                    {listConfirmedAdminUsers(inventory?.localUsers).map((user) => (
+                      <option key={user.sid} value={user.name}>{user.name}</option>
+                    ))}
+                  </select>
+                </div>
+              )}
               {latestBaseline ? (
                 <div className="wl-notice-box info">
                   <strong>Baseline registrada ({latestBaseline.transactionId.slice(0, 8)})</strong>
@@ -2832,7 +2865,7 @@ export function DesktopControlCenter({
               ) : (
                 <p className="wl-muted">
                   {mode === "Real" && !canCreateBaseline
-                    ? "É preciso confirmar o inventário, a conta de Aluno e o pré-voo."
+                    ? "É preciso confirmar o inventário, a conta de Aluno, uma conta administradora habilitada e o pré-voo."
                     : "As aplicações registradas têm opções de reversão no histórico da sessão."}
                 </p>
               )}
@@ -2855,11 +2888,11 @@ export function DesktopControlCenter({
                 <div className="wl-tx-item" key={tx.transactionId}>
                   <div>
                     <strong>{tx.policyIds.length} política(s) · ID {tx.transactionId.slice(0, 8)}</strong>
-                    <small>{new Date(tx.createdAt).toLocaleString()} · {tx.status === "Committed" ? "Gravada" : tx.status === "RolledBack" ? "Revertida" : "Sem confirmação de recuperação"}</small>
+                    <small>{new Date(tx.createdAt).toLocaleString()} · {recoveryStatusLabel(tx.status)}</small>
                   </div>
-                  {tx.status === "Committed" && recoveryPermissions(tx.policyIds).map((permission) => (
+                  {isRecoveryReviewable(tx.status) && recoveryPermissions(tx.policyIds).map((permission) => (
                     <button key={permission.id} type="button" className="wl-button secondary" disabled={busy || recoveryBusy}
-                      onClick={() => void reviewRecovery(tx.transactionId, permission)}>
+                      onClick={() => void reviewRecovery(tx.transactionId, permission, tx.status)}>
                       Revisar restauração de {permission.name}
                     </button>
                   ))}
@@ -2913,7 +2946,7 @@ export function DesktopControlCenter({
                           !currentRecoveryHistory?.transactions?.some((item) => item.transactionId.toLowerCase() === tx.transactionId.toLowerCase()) &&
                           recoveryPermissions(tx.policyIds).map((permission) => (
                             <button key={permission.id} type="button" className="wl-button secondary" disabled={busy || recoveryBusy}
-                              onClick={() => void reviewRecovery(tx.transactionId, permission)}>
+                              onClick={() => void reviewRecovery(tx.transactionId, permission, "Committed")}>
                               Revisar restauração de {permission.name}
                             </button>
                           ))}

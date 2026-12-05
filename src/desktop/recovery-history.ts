@@ -39,3 +39,26 @@ export function readRecoveryHistory(response: IpcResponse): RecoveryTransaction[
   const transactions = rows as RecoveryTransaction[];
   return new Set(transactions.map((tx) => tx.transactionId.toLowerCase())).size === transactions.length ? transactions : null;
 }
+
+/** States a user can open a restore preview for. Applying and RollingBack indicate an interrupted or active transaction. */
+const REVIEWABLE_STATUSES: ReadonlySet<TransactionStatus> = new Set<TransactionStatus>(["Committed", "Applying", "RollingBack"]);
+
+export function isRecoveryReviewable(status: TransactionStatus): boolean {
+  return REVIEWABLE_STATUSES.has(status);
+}
+
+export function recoveryStatusLabel(status: TransactionStatus): string {
+  switch (status) {
+    case "Committed": return "Gravada";
+    case "RolledBack": return "Revertida";
+    case "Applying": return "Aplicação interrompida ou em andamento";
+    case "RollingBack": return "Reversão interrompida ou em andamento";
+    default: return "Sem confirmação de recuperação";
+  }
+}
+
+export function recoveryStatusNotice(status: TransactionStatus | undefined): string | null {
+  if (status === "Applying") return "O executor registra esta transação como Aplicação em andamento. Se o aplicativo foi fechado durante a gravação, a restauração devolve a política ao estado anterior.";
+  if (status === "RollingBack") return "O executor registra esta transação como Reversão em andamento. Se a reversão foi interrompida, a restauração a conclui.";
+  return null;
+}

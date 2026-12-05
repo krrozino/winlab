@@ -2,7 +2,8 @@
 
 import { useEffect, useRef } from "react";
 import type { OperatingMode } from "@/lib/types";
-import type { LocalUserDto } from "./contracts";
+import type { LocalUserDto, TransactionStatus } from "./contracts";
+import { recoveryStatusLabel, recoveryStatusNotice } from "./recovery-history";
 import type {
   AdminPermissionDto,
   AdminPermissionPreviewDto
@@ -40,6 +41,7 @@ export interface AdminDrawerPreviewState {
   permission: AdminPreviewPermission | null;
   elevatedReadUsed?: boolean;
   canWrite?: boolean;
+  recoveryStatus?: TransactionStatus;
 }
 
 export interface ReviewDrawerProps {
@@ -198,6 +200,13 @@ export function ReviewDrawer({
           </div>
 
           <div className="wl-drawer-body">
+            {adminPreview.recoveryStatus && preview.transactionId && (
+              <div className="wl-notice-box info" role="status">
+                <strong>Restauração vinculada · {preview.target?.name ?? "conta"} · transação {preview.transactionId.slice(0, 8)}</strong>
+                <p>Política: {permission?.name ?? preview.permissionId}. Estado confirmado pelo executor: {recoveryStatusLabel(adminPreview.recoveryStatus)}.</p>
+                {recoveryStatusNotice(adminPreview.recoveryStatus) && <p>{recoveryStatusNotice(adminPreview.recoveryStatus)}</p>}
+              </div>
+            )}
             {busy && (
               <div className="wl-feedback warning" role="status" aria-live="polite">
                 <div>

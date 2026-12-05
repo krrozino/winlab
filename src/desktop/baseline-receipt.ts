@@ -37,3 +37,16 @@ export function readBaselineReceipt(response: IpcResponse<BaselineCreationResult
   }
   return { receipt: { transactionId: data.transactionId, message: data.message || "Baseline de demonstração registrada." } };
 }
+
+/** The configured administrator is usable only when the confirmed read lists it as an enabled local administrator. */
+export function listConfirmedAdminUsers(users: LocalUserDto[] | undefined): LocalUserDto[] {
+  if (!Array.isArray(users)) return [];
+  return users.filter((user) =>
+    user.enabled === true && user.isAdmin === true && user.privilegeClassification === "Administrator" &&
+    typeof user.sid === "string" && /^S-1-5-21-\d+-\d+-\d+-\d+$/.test(user.sid));
+}
+
+export function getConfirmedAdminUser(users: LocalUserDto[] | undefined, name: string | undefined): LocalUserDto | undefined {
+  const wanted = name?.trim().toLowerCase();
+  return wanted ? listConfirmedAdminUsers(users).find((user) => user.name.trim().toLowerCase() === wanted) : undefined;
+}
