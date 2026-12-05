@@ -30,7 +30,8 @@ public sealed class AdminPermissionService(
         var target = FindTarget(targetUserSid);
         var environment = management();
         var history = await journal.ReadAsync(ct);
-        bool canWrite = authorized && journal.CanWrite && history.Complete && environment.Status == "NotDetected";
+        bool canWrite = authorized && journal.CanWrite && history.Complete &&
+            environment.Status == "NotDetected" && environment.EntraScope != "User";
         var definitions = new List<AdminPermissionDto>();
         foreach (var policy in catalog.GetAllPolicies())
         {
@@ -114,9 +115,15 @@ public sealed class AdminPermissionService(
             {
                 TransactionId = source.Transaction.TransactionId,
                 TargetUserSid = preview.Target?.Sid
-            }, ct, tx => EligibleRollback(tx, prepared.Policy) &&
-                Equal(BaselineFor(tx, prepared.Policy), prepared.Observation.Baseline!) &&
-                Equal(Capture(prepared.Policy, preview.Target?.Sid), prepared.Observation.Observed),
+            }, ct, tx =>
+            {
+                var observed = Capture(prepared.Policy, preview.Target?.Sid);
+                return (prepared.Resume
+                        ? CanResume(source with { Transaction = tx }, prepared.Policy, preview.Target, prepared.History, observed)
+                        : EligibleRollback(tx, prepared.Policy) && (!userPoliciesOnly || TransactionEngine.HasVerifiedRecovery(tx)))
+                    && Equal(BaselineFor(tx, prepared.Policy), prepared.Observation.Baseline!)
+                    && Equal(observed, prepared.Observation.Observed);
+            },
                 policyId: prepared.Policy.PolicyId);
             if (!outcome.Success)
                 throw new InvalidOperationException("O Windows não confirmou a restauração. Consulte o estado antes de tentar novamente.");
@@ -138,8 +145,10 @@ public sealed class AdminPermissionService(
             throw new ArgumentException("O destino informado não corresponde ao escopo da política.");
         var environment = management();
         var history = await journal.ReadAsync(ct);
-        bool canWrite = authorized && journal.CanWrite && history.Complete && environment.Status == "NotDetected";
-        var observation = Inspect(policy, target, environment, history, canWrite);
+        bool canWrite = authorized && journal.CanWrite && history.Complete &&
+            environment.Status == "NotDetected" && environment.EntraScope != "User";
+        var observation = Inspect(policy, target, environment, history, canWrite, plan.TransactionId);
+        bool resume = observation.Resume && plan.Intent == "Restore" && plan.TransactionId != null;
         bool matchesTransaction = plan.TransactionId == null || plan.Intent == "Restore" &&
             string.Equals(plan.TransactionId, observation.Record?.Transaction.TransactionId, StringComparison.OrdinalIgnoreCase);
         var before = observation.Permission.State;
@@ -157,20 +166,21 @@ public sealed class AdminPermissionService(
             plan, target, environment, history.Complete, before, after, observation.Observed,
             transaction = observation.Record?.Transaction.TransactionId,
             transactionStatus = observation.Record?.Transaction.Status,
+            recoveryDigest = observation.Record?.Transaction.RecoveryDigest,
             observation.Permission.Supported
         });
         bool allowed = matchesTransaction && authorized && observation.Permission.Intents.Contains(plan.Intent) &&
-            (plan.Intent == "Preserve" || canWrite);
+            (plan.Intent == "Preserve" || canWrite) && (!observation.Resume || resume || plan.Intent == "Preserve");
         var limitations = matchesTransaction ? observation.Permission.Limitations
             : [..observation.Permission.Limitations,
                 "Esta transação não foi confirmada como a configuração mais recente para esta política e conta."];
         var preview = new AdminPermissionPreviewDto(revision, policy.PolicyId, plan.Intent, policy.Scope.ToString(),
-            target, before, after, allowed, limitations, plan.TransactionId);
-        return new(policy, observation, preview);
+            target, ProjectState(before), ProjectState(after), allowed, limitations, plan.TransactionId);
+        return new(policy, observation, preview, history, resume);
     }
 
     private PolicyObservation Inspect(IPolicyHandler policy, AdminAccountDto? target, AdminManagementDto environment,
-        AdminPolicyHistory history, bool canWrite)
+        AdminPolicyHistory history, bool canWrite, string? transactionId = null)
     {
         var (supported, detail) = capability(policy);
         var limits = new List<string> { ObservationLimit, AllowLimit, BaselineLimit };
@@ -198,17 +208,25 @@ public sealed class AdminPermissionService(
             }
         }
 
-        var record = inconclusive ? null : LatestRecord(policy, target?.Sid, history, observed);
+        var latest = inconclusive ? null : LatestRecord(policy, target?.Sid, history, observed);
+        var requested = userPoliciesOnly && !inconclusive && transactionId != null && history.Complete
+            ? AdminPolicyJournal.Find(history, transactionId) : null;
+        bool resume = (requested ?? latest) is { } pending && !inconclusive &&
+            CanResume(pending, policy, target, history, observed);
+        var record = resume && requested != null ? requested : latest;
         bool committed = record?.Transaction.Status == TransactionStatus.Committed;
         bool owned = history.Complete && committed && IsBlockedRecord(record!.Transaction, policy) && Equal(observed, blocked);
-        SettingsValue[]? baseline = owned && EligibleRollback(record!.Transaction, policy) &&
-            record.Engine.IsBoundToThisMachine(record.Transaction) &&
-            (!userPoliciesOnly || !RecoveryHistory.HasLaterChange(record.Transaction, policy.PolicyId, history))
-            ? BaselineFor(record.Transaction, policy) : null;
+        SettingsValue[]? baseline = resume || (owned && EligibleRollback(record!.Transaction, policy) &&
+            record.Engine.IsBoundToThisMachine(record.Transaction) && (!userPoliciesOnly ||
+                (TransactionEngine.HasVerifiedRecovery(record.Transaction) &&
+                !RecoveryHistory.HasLaterChange(record.Transaction, policy.PolicyId, history))))
+            ? BaselineFor(record!.Transaction, policy) : null;
         if (owned && baseline == null)
             limits.Add("O baseline encontrado não confirma todos os valores necessários para restaurar esta política.");
-        if (record != null && !owned)
-            limits.Add("Há divergência ou recuperação pendente no histórico. A central preservará os valores observados.");
+        if (resume)
+            limits.Add("Cópia WinLab confirmada. Abra a restauração da operação no Histórico para revisar o estado antes de retomar.");
+        else if ((record != null && !owned) || (requested != null && !ReferenceEquals(record, requested)))
+            limits.Add("A recuperação está bloqueada enquanto a cópia, o estado observado ou a ordem das alterações forem inconclusivos.");
 
         bool anyValue = observed.Any(value => value.Exists);
         string origin = inconclusive || !history.Complete ? "Inconclusive" : owned ? "WinLab" :
@@ -221,17 +239,17 @@ public sealed class AdminPermissionService(
             : !userPoliciesOnly && policy.Scope == PolicyScope.Machine;
         if (canWrite && supported && eligibleTarget && !inconclusive)
         {
-            if (!anyValue && record == null) intents.Add("Block");
+            if (!anyValue && record == null && requested == null) intents.Add("Block");
             if (baseline != null)
             {
                 intents.Add("Restore");
-                if (baseline.All(value => !value.Exists)) intents.Add("Allow");
+                if (!resume && baseline.All(value => !value.Exists)) intents.Add("Allow");
             }
         }
         var permission = new AdminPermissionDto(policy.PolicyId, policy.Title, policy.Category, policy.Description,
             policy.Description, policy.Scope.ToString(), policy.Risk.ToString(), detail, supported, policy.RequiresRestart,
-            policy.RequiresLogoff, policy.RequiresAppRestart, "Transaction", intents, limits, state);
-        return new(permission, observed, blocked, baseline, record);
+            policy.RequiresLogoff, policy.RequiresAppRestart, "Transaction", intents, limits, ProjectState(state));
+        return new(permission, observed, blocked, baseline, record, resume);
     }
 
     private async Task<AdminPermissionDto> InspectExpansionAsync(string target, AdminManagementDto environment,
@@ -285,7 +303,8 @@ public sealed class AdminPermissionService(
         SettingsValue[] observed) => history.Records
         .Where(record => record.Transaction.Status != TransactionStatus.RolledBack &&
             (policy.Scope != PolicyScope.User || record.Transaction.TargetUserSid == targetSid))
-        .OrderByDescending(record => record.Transaction.CreatedAt)
+        .OrderByDescending(record => record.Transaction.RecoveryOrder)
+        .ThenByDescending(record => record.Transaction.CreatedAt)
         .FirstOrDefault(record =>
         {
             var tx = record.Transaction;
@@ -294,6 +313,32 @@ public sealed class AdminPermissionService(
                     action.Status == "RolledBackAndVerified")) return false;
             return tx.Status != TransactionStatus.Failed || !Equal(Describe(entries), observed);
         });
+
+    private bool CanResume(AdminPolicyRecord record, IPolicyHandler policy, AdminAccountDto? target,
+        AdminPolicyHistory history, SettingsValue[] observed)
+    {
+        var tx = record.Transaction;
+        if (!userPoliciesOnly || !history.Complete || tx.Status is not
+            (TransactionStatus.Applying or TransactionStatus.RollingBack or TransactionStatus.RolledBack) ||
+            policy is not RegistryValuePolicyHandler { Scope: PolicyScope.User } ||
+            target is not { Enabled: true, Protected: false, PrivilegeClassification: "StandardUser", Sid: { } sid } ||
+            !string.Equals(tx.TargetUserSid, sid, StringComparison.Ordinal) || !record.Engine.IsBoundToThisMachine(tx) ||
+            !TransactionEngine.HasVerifiedRecovery(tx) || tx.Baseline.Entries.Count != 1 || tx.RollbackPlan.Count != 1 ||
+            !HasValidRollbackLayout(tx, policy) || tx.RollbackPlan[0].Hive != RegistryHiveType.Users.ToString() ||
+            RecoveryHistory.HasLaterChange(tx, policy.PolicyId, history))
+            return false;
+
+        // A repeated restore is safe only while the original value is still in place.
+        if (Equal(observed, BaselineFor(tx, policy))) return true;
+        if (tx.Status == TransactionStatus.RolledBack || tx.RollbackPlan[0].Status == "RolledBackAndVerified") return false;
+
+        // The verified intent was persisted before the first mutation. No other effective value is ours to change.
+        return tx.RecoveryIntent == PolicyDesiredState.Blocked ? Equal(observed, Expected(policy))
+            : observed.Length == 1 && !observed[0].Exists;
+    }
+
+    private AdminPermissionStateDto ProjectState(AdminPermissionStateDto state) =>
+        userPoliciesOnly ? state with { ObservedValue = null } : state;
 
     private static bool IsBlockedRecord(TransactionDto tx, IPolicyHandler policy) =>
         tx.Actions.LastOrDefault(action => SamePolicy(action.PolicyId, policy)) is { Status: "AppliedAndVerified" } action &&
@@ -335,7 +380,8 @@ public sealed class AdminPermissionService(
         Describe(transaction.Baseline.Entries.Where(entry => SamePolicy(entry.PolicyId, policy)));
 
     private SettingsValue[] Capture(IPolicyHandler policy, string? sid) =>
-        Describe(_baselines.CaptureBaseline([policy], sid).Snapshot.Entries);
+        Describe(_baselines.CaptureBaseline([policy], sid,
+            requireComplete: userPoliciesOnly && policy.Scope == PolicyScope.User).Snapshot.Entries);
 
     private static AdminPermissionStateDto DescribeState(SettingsValue[] values, SettingsValue[] blocked, string origin) =>
         new(origin, Equal(values, blocked) ? "Blocked" : values.Any(value => value.Exists) ? "Configured" : "NotConfigured",
@@ -362,6 +408,7 @@ public sealed class AdminPermissionService(
 
     private sealed record SettingsValue(string Path, string Name, bool Exists, string? Kind, object? Value);
     private sealed record PolicyObservation(AdminPermissionDto Permission, SettingsValue[] Observed,
-        SettingsValue[] Blocked, SettingsValue[]? Baseline, AdminPolicyRecord? Record);
-    private sealed record Prepared(IPolicyHandler Policy, PolicyObservation Observation, AdminPermissionPreviewDto Preview);
+        SettingsValue[] Blocked, SettingsValue[]? Baseline, AdminPolicyRecord? Record, bool Resume);
+    private sealed record Prepared(IPolicyHandler Policy, PolicyObservation Observation, AdminPermissionPreviewDto Preview,
+        AdminPolicyHistory History, bool Resume);
 }

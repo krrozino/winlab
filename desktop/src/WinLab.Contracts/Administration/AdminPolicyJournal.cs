@@ -26,15 +26,16 @@ public interface IAdminPolicyJournal
     Task<AdminPolicyHistory> ReadAsync(CancellationToken ct);
 }
 
-public sealed class AdminPolicyJournal(IPolicyCatalog catalog, IRegistryService registry, IUserHiveManager hives)
+public sealed class AdminPolicyJournal(IPolicyCatalog catalog, IRegistryService registry, IUserHiveManager hives,
+    bool canAccessRawJournal = true)
     : IAdminPolicyJournal
 {
     private static string InstallRoot =>
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "WinLab");
-    private static string JournalPath => Path.Combine(InstallRoot, "AdministrationTransactions");
+    private static string JournalPath => Path.Combine(InstallRoot, "AdministrationRecovery");
 
-    public bool CanWrite => OperatingSystem.IsWindows() && IsProtectedDirectory(InstallRoot)
-        && (!Directory.Exists(JournalPath) || IsProtectedDirectory(JournalPath));
+    public bool CanWrite => canAccessRawJournal && OperatingSystem.IsWindows() && IsProtectedDirectory(InstallRoot) &&
+        CheckPriorRecovery(registry) == null && (!PathPresent(JournalPath) || IsPrivatePath(JournalPath, directory: true));
 
     public async Task<AdminPolicyRecord?> FindAsync(string transactionId, CancellationToken ct = default)
         => Find(await ReadAsync(ct), transactionId);
@@ -47,11 +48,7 @@ public sealed class AdminPolicyJournal(IPolicyCatalog catalog, IRegistryService 
         return records.Length == 1 ? records[0] : null;
     }
 
-    public TransactionEngine OpenForWrite() => OpenForWrite(includeStandardReaders: true);
-
-    public TransactionEngine OpenForInitialBaseline() => OpenForWrite(includeStandardReaders: false);
-
-    private TransactionEngine OpenForWrite(bool includeStandardReaders)
+    public TransactionEngine OpenForWrite()
     {
         if (!OperatingSystem.IsWindows() || !CanWrite)
             throw new InvalidOperationException("O diretório de baselines administrativos não é confiável.");
@@ -60,49 +57,46 @@ public sealed class AdminPolicyJournal(IPolicyCatalog catalog, IRegistryService 
         {
             var administrators = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
             var system = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
-            var authenticated = new SecurityIdentifier(WellKnownSidType.AuthenticatedUserSid, null);
             var security = new DirectorySecurity();
             security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
             security.SetOwner(administrators);
             AddRule(security, administrators, FileSystemRights.FullControl);
             AddRule(security, system, FileSystemRights.FullControl);
-            AddRule(security, authenticated, FileSystemRights.ReadAndExecute);
             new DirectoryInfo(JournalPath).Create(security);
         }
 
-        if (!IsProtectedDirectory(JournalPath)) throw new InvalidOperationException("O Windows não confirmou o diretório protegido de baselines.");
-        return Engine(JournalPath, (path, mode) => OpenProtectedRecord(path, mode, includeStandardReaders));
+        if (!IsPrivatePath(JournalPath, directory: true))
+            throw new InvalidOperationException("O Windows não confirmou o diretório administrativo privado.");
+        return Engine(JournalPath, OpenProtectedRecord);
     }
 
     public async Task<AdminPolicyHistory> ReadAsync(CancellationToken ct)
     {
         var records = new List<AdminPolicyRecord>();
-        if (!OperatingSystem.IsWindows()) return new(records, false);
+        if (!canAccessRawJournal || !OperatingSystem.IsWindows()) return new(records, false);
 
-        var legacyRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "WinLab");
-        var legacyPath = Path.Combine(legacyRoot, "transactions");
-        bool complete = await ReadDirectoryAsync(JournalPath, InstallRoot, records, ct);
-        // Baselines antigos só são considerados quando o diretório e os arquivos têm ACLs confiáveis.
-        if (Directory.Exists(legacyPath) && IsProtectedDirectory(legacyRoot) && IsProtectedDirectory(legacyPath))
-            complete &= await ReadDirectoryAsync(legacyPath, legacyRoot, records, ct);
-        return new(records, complete);
+        return new(records, await ReadDirectoryAsync(records, ct));
     }
 
     [SupportedOSPlatform("windows")]
-    private async Task<bool> ReadDirectoryAsync(string path, string parent, List<AdminPolicyRecord> records, CancellationToken ct)
+    private async Task<bool> ReadDirectoryAsync(List<AdminPolicyRecord> records, CancellationToken ct)
     {
-        if (!Directory.Exists(path)) return !File.Exists(path);
-        if (!IsProtectedDirectory(parent) || !IsProtectedDirectory(path)) return false;
-        var engine = Engine(path, (file, mode) => OpenProtectedRecord(file, mode, includeStandardReaders: true));
         try
         {
-            foreach (string file in Directory.EnumerateFiles(path, "*.json"))
+            if (!IsProtectedDirectory(InstallRoot)) return false;
+            if (!PathPresent(JournalPath)) return true;
+            if (!IsPrivatePath(JournalPath, directory: true)) return false;
+            var engine = Engine(JournalPath, OpenProtectedRecord);
+            var orders = new HashSet<long>();
+            foreach (string file in Directory.EnumerateFiles(JournalPath, "*.json"))
             {
                 ct.ThrowIfCancellationRequested();
-                if (!ExecutorInstallTrust.IsProtectedPath(file)) return false;
+                if (!IsPrivatePath(file, directory: false)) return false;
                 string id = Path.GetFileNameWithoutExtension(file);
                 var transaction = await engine.GetTransactionAsync(id, ct);
-                if (transaction == null || transaction.TransactionId != id) return false;
+                if (transaction == null || transaction.TransactionId != id ||
+                    transaction.RecoveryOrder is not > 0 || !orders.Add(transaction.RecoveryOrder.Value))
+                    return false;
                 records.Add(new(engine, transaction));
             }
             return true;
@@ -116,7 +110,7 @@ public sealed class AdminPolicyJournal(IPolicyCatalog catalog, IRegistryService 
     [SupportedOSPlatform("windows")]
     private TransactionEngine Engine(string path, Func<string, FileMode, Stream> writer) =>
         new(catalog, registry, hives, path, createDirectory: false, protectedRecordWriter: writer,
-            verifyProtectedRecord: ExecutorInstallTrust.IsProtectedPath, readMachineBinding: ReadMachineBinding,
+            verifyProtectedRecord: file => IsPrivatePath(file, directory: false), readMachineBinding: ReadMachineBinding,
             userPoliciesOnly: true);
 
     private string? ReadMachineBinding()
@@ -127,21 +121,66 @@ public sealed class AdminPolicyJournal(IPolicyCatalog catalog, IRegistryService 
             : null;
     }
 
-    private static Stream OpenProtectedRecord(string path, FileMode mode, bool includeStandardReaders)
+    private static Stream OpenProtectedRecord(string path, FileMode mode)
     {
         if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException();
         var administrators = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
         var system = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
-        var authenticated = new SecurityIdentifier(WellKnownSidType.AuthenticatedUserSid, null);
         var security = new FileSecurity();
         security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
         security.SetOwner(administrators);
         security.AddAccessRule(new FileSystemAccessRule(administrators, FileSystemRights.FullControl, AccessControlType.Allow));
         security.AddAccessRule(new FileSystemAccessRule(system, FileSystemRights.FullControl, AccessControlType.Allow));
-        if (includeStandardReaders)
-            security.AddAccessRule(new FileSystemAccessRule(authenticated, FileSystemRights.Read, AccessControlType.Allow));
         return new FileInfo(path).Create(mode, FileSystemRights.Write, FileShare.None, 4096, FileOptions.None, security);
     }
+
+    public static string? CheckPriorRecovery(IRegistryService registry)
+    {
+        string programData = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "WinLab");
+        return CheckPriorRecovery(PathPresent,
+            [Path.Combine(InstallRoot, "AdministrationTransactions"), Path.Combine(programData, "transactions"),
+                Path.Combine(programData, "state.json"), Path.Combine(programData, "Backups")],
+            () => registry.KeyExists(RegistryHiveType.LocalMachine, ExpansionEngine.Journal) &&
+                registry.GetValueNames(RegistryHiveType.LocalMachine, ExpansionEngine.Journal).Length != 0);
+    }
+
+    internal static string? CheckPriorRecovery(Func<string, bool> exists, string[] priorPaths, Func<bool> hasExpansion)
+    {
+        try
+        {
+            if (priorPaths.Any(exists))
+                return "Histórico legado do WinLab detectado. Preserve os arquivos e use uma estação limpa ou encaminhe a recuperação ao administrador.";
+            if (hasExpansion())
+                return "Histórico anterior de expansão detectado. Preserve as políticas e encaminhe a revisão ao administrador antes de aplicar.";
+            return null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or SecurityException)
+        {
+            return "Não foi possível verificar se há recuperação legada ou de expansão. A aplicação fica bloqueada.";
+        }
+    }
+
+    private static bool PathPresent(string path)
+    {
+        try { _ = File.GetAttributes(path); return true; }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException) { return false; }
+    }
+
+    [SupportedOSPlatform("windows")]
+    private static bool IsPrivatePath(string path, bool directory)
+    {
+        var attributes = File.GetAttributes(path);
+        if (attributes.HasFlag(FileAttributes.ReparsePoint) || attributes.HasFlag(FileAttributes.Directory) != directory)
+            return false;
+
+        var security = directory ? (FileSystemSecurity)new DirectoryInfo(path).GetAccessControl()
+            : new FileInfo(path).GetAccessControl();
+        return security.AreAccessRulesProtected && IsAdministrativeSid(security.GetOwner(typeof(SecurityIdentifier))?.Value) &&
+            security.GetAccessRules(true, true, typeof(SecurityIdentifier)).OfType<FileSystemAccessRule>().All(rule =>
+                rule.AccessControlType != AccessControlType.Allow || IsAdministrativeSid(rule.IdentityReference.Value));
+    }
+
+    internal static bool IsAdministrativeSid(string? sid) => sid is "S-1-5-32-544" or "S-1-5-18";
 
     [SupportedOSPlatform("windows")]
     private static bool IsProtectedDirectory(string path)

@@ -580,7 +580,10 @@ namespace WinLab.Executor
                     return Project(new AdminPolicyHistory(records, true));
                 }
 
-                return await WithProtectedTransactionAsync(async store => Project(await store.ReadAsync(ct)));
+                if (_protectedTransactions == null || !HasProtectedAccess())
+                    return RecoveryHistory.Unavailable(id);
+
+                return Project(await _protectedTransactions.ReadAsync(ct));
             }
             catch (Exception ex) when (IsProtectedTransactionFailure(ex))
             {
@@ -611,7 +614,7 @@ namespace WinLab.Executor
             {
                 var receipt = _hasSyntheticBaselineDependencies
                     ? await CaptureAsync(_engine)
-                    : await WithProtectedTransactionAsync(store => CaptureAsync(store.OpenForInitialBaseline()));
+                    : await WithProtectedTransactionAsync(store => CaptureAsync(store.OpenForWrite()));
 
                 return IpcResponse<object>.Ok(id, new
                 {
@@ -652,10 +655,15 @@ namespace WinLab.Executor
             }
         }
 
+        private static bool HasProtectedAccess() =>
+            OperatingSystem.IsWindows() && IsCurrentProcessElevated() && ExecutorInstallTrust.IsAdministrationStoreProtected();
+
         private async Task<T> WithProtectedTransactionAsync<T>(Func<AdminPolicyJournal, Task<T>> operation)
         {
-            if (_protectedTransactions == null || !IsCurrentProcessElevated() ||
-                !ExecutorInstallTrust.IsAdministrationStoreProtected() || WindowsAdminDiagnostics.QueryManagement().Status != "NotDetected")
+            if (_protectedTransactions == null || !HasProtectedAccess() || !_protectedTransactions.CanWrite)
+                throw new InvalidOperationException();
+            var management = WindowsAdminDiagnostics.QueryManagement();
+            if (management.Status != "NotDetected" || management.EntraScope == "User")
                 throw new InvalidOperationException();
 
             using var gate = AdminIpc.OpenProtectedWriteLock(AdminIpc.AdministrativeWriteLock);

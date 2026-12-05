@@ -53,7 +53,8 @@ public static class RecoveryHistory
             .Where(record => record.Transaction.Baseline.Entries.Count != 0 &&
                 record.Transaction.Baseline.Entries.All(entry => entry.Scope == PolicyScope.User &&
                     !string.IsNullOrEmpty(entry.PolicyId) && Catalog.GetPolicy(entry.PolicyId)?.Scope == PolicyScope.User))
-            .OrderByDescending(record => record.Transaction.CreatedAt)
+            .OrderByDescending(record => record.Transaction.RecoveryOrder)
+            .ThenByDescending(record => record.Transaction.CreatedAt)
             .Take(transactionId == null ? 50 : 2)
             .Select(record => new
             {
@@ -75,7 +76,10 @@ public static class RecoveryHistory
         history.Records.Any(record =>
         {
             var transaction = record.Transaction;
-            return transaction.TransactionId != source.TransactionId && transaction.CreatedAt >= source.CreatedAt &&
+            bool laterOrUncertain = source.RecoveryOrder.HasValue
+                ? !transaction.RecoveryOrder.HasValue || transaction.RecoveryOrder >= source.RecoveryOrder
+                : transaction.CreatedAt >= source.CreatedAt;
+            return transaction.TransactionId != source.TransactionId && laterOrUncertain &&
                 string.Equals(transaction.TargetUserSid, source.TargetUserSid, StringComparison.Ordinal) &&
                 record.Engine.IsBoundToThisMachine(transaction) &&
                 transaction.Status is not (TransactionStatus.Pending or TransactionStatus.RolledBack) &&

@@ -2,10 +2,13 @@ using System;
 using System.IO;
 using System.Linq;
 using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
 using WinLab.Contracts;
 using WinLab.Contracts.Administration;
+using WinLab.Contracts.Expansion;
 using WinLab.Contracts.Policies;
+using WinLab.Desktop.Services;
 using WinLab.Contracts.RegistryServices;
 using WinLab.Contracts.Transactions;
 using WinLab.Executor;
@@ -304,6 +307,240 @@ public sealed class VerifiedBaselineTests : IDisposable
         Assert.Equal("RECOVERY_SCOPE_INVALID", (await QueryHistoryAsync(reopened, new { targetUserSid = AdministratorSid })).ErrorCode);
         Assert.Equal("RECOVERY_SCOPE_INVALID", (await QueryHistoryAsync(reopened, new { targetUserSid = StudentSid, path = "unexpected" })).ErrorCode);
         Assert.Equal("RECOVERY_SCOPE_INVALID", (await QueryHistoryAsync(reopened, new { targetUserSid = StudentSid }, type: "command")).ErrorCode);
+    }
+
+    [Fact]
+    public async Task PublicPreviewRestoresInterruptedApplyAfterRestartAndRepeatsSafely()
+    {
+        SetWallpaper(StudentSid, 0);
+        var request = await InterruptApplyAsync();
+        Assert.Equal(1, ReadWallpaper(StudentSid));
+        var restarted = CreatePrivateEngine();
+        Assert.Equal(TransactionStatus.Applying, (await restarted.GetTransactionAsync(request.TransactionId!))!.Status);
+        Assert.True((await QueryHistoryAsync(CreateHost(restarted), new { targetUserSid = StudentSid })).Success);
+
+        var admin = CreateAdminIpc(restarted);
+        var plan = RestorePlan(request.TransactionId!);
+        var preview = await PreviewAsync(admin, plan);
+        Assert.True(preview.GetProperty("canApply").GetBoolean());
+        Assert.Equal(JsonValueKind.Null, preview.GetProperty("before").GetProperty("observedValue").ValueKind);
+        Assert.Equal(JsonValueKind.Null, preview.GetProperty("after").GetProperty("observedValue").ValueKind);
+        Assert.True((await ApplyAsync(admin, plan, preview)).Success);
+        Assert.Equal(0, ReadWallpaper(StudentSid));
+        Assert.Equal(TransactionStatus.RolledBack, (await restarted.GetTransactionAsync(request.TransactionId!))!.Status);
+
+        var reopenedAgain = CreateAdminIpc(CreatePrivateEngine());
+        var repeated = await PreviewAsync(reopenedAgain, plan);
+        Assert.True(repeated.GetProperty("canApply").GetBoolean());
+        Assert.True((await ApplyAsync(reopenedAgain, plan, repeated)).Success);
+        Assert.Equal(0, ReadWallpaper(StudentSid));
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task RestartResumesRollbackBeforeOrAfterItsValueWrite(int interruption)
+    {
+        SetWallpaper(StudentSid, 0);
+        int writes = 0;
+        bool recovering = false;
+        var engine = CreatePrivateEngine((path, mode) => recovering && ++writes == interruption
+            ? throw new SimulatedInterruption() : OpenWrite(path, mode));
+        var applied = await engine.ApplyTransactionAsync(CandidateChange(StudentSid));
+        Assert.True(applied.Success);
+        var plan = RestorePlan(applied.TransactionId);
+        var admin = CreateAdminIpc(engine);
+        var preview = await PreviewAsync(admin, plan);
+        Assert.True(preview.GetProperty("canApply").GetBoolean());
+
+        recovering = true;
+        await Assert.ThrowsAsync<SimulatedInterruption>(() => ApplyAsync(admin, plan, preview));
+        Assert.Equal(interruption == 1 ? 1 : 0, ReadWallpaper(StudentSid));
+
+        var reopened = CreatePrivateEngine();
+        Assert.Equal(interruption == 1 ? TransactionStatus.Committed : TransactionStatus.RollingBack,
+            (await reopened.GetTransactionAsync(applied.TransactionId))!.Status);
+        var restarted = CreateAdminIpc(reopened);
+        var recovery = await PreviewAsync(restarted, plan);
+        Assert.True(recovery.GetProperty("canApply").GetBoolean());
+        Assert.True((await ApplyAsync(restarted, plan, recovery)).Success);
+        Assert.Equal(0, ReadWallpaper(StudentSid));
+    }
+
+    [Theory]
+    [InlineData("valor")]
+    [InlineData("conta")]
+    [InlineData("máquina")]
+    [InlineData("cópia")]
+    [InlineData("posterior")]
+    public async Task InterruptedRecoveryRejectsDivergenceDifferentScopeCorruptionOrLaterOperation(string reason)
+    {
+        SetWallpaper(StudentSid, 0);
+        var request = await InterruptApplyAsync();
+        var engine = CreatePrivateEngine(machine: reason == "máquina" ? "OTHER-FIXTURE" : FixtureMachine);
+        if (reason == "valor") SetWallpaper(StudentSid, 9);
+        if (reason == "posterior")
+        {
+            Assert.True((await engine.ApplyTransactionAsync(CandidateChange(StudentSid))).Success);
+            Assert.Equal(1, ReadWallpaper(StudentSid));
+        }
+        if (reason == "cópia")
+        {
+            var snapshot = Directory.GetFiles(_dir.FullName, "*.snapshot").OrderBy(path => path).Last();
+            var record = JsonSerializer.Deserialize<TransactionDto>(await File.ReadAllTextAsync(snapshot))!;
+            record.Baseline.Entries[0].OriginalValue = 9;
+            record.RollbackPlan[0].RestoreValue = 9;
+            await File.WriteAllTextAsync(snapshot, JsonSerializer.Serialize(record));
+        }
+
+        var admin = CreateAdminIpc(engine);
+        var plan = RestorePlan(request.TransactionId!, reason == "conta" ? OtherSid : StudentSid);
+        var preview = await PreviewAsync(admin, plan);
+        Assert.False(preview.GetProperty("canApply").GetBoolean());
+        Assert.False((await ApplyAsync(admin, plan, preview)).Success);
+        Assert.Equal(reason == "valor" ? 9 : 1, ReadWallpaper(StudentSid));
+    }
+
+    [Fact]
+    public async Task RecoveryRechecksLiveStateAfterThePreview()
+    {
+        SetWallpaper(StudentSid, 0);
+        var request = await InterruptApplyAsync();
+        var admin = CreateAdminIpc(CreatePrivateEngine());
+        var plan = RestorePlan(request.TransactionId!);
+        var preview = await PreviewAsync(admin, plan);
+        Assert.True(preview.GetProperty("canApply").GetBoolean());
+        SetWallpaper(StudentSid, 9);
+        Assert.False((await ApplyAsync(admin, plan, preview)).Success);
+        Assert.Equal(9, ReadWallpaper(StudentSid));
+    }
+
+    [Fact]
+    public async Task PublicPermissionQueriesNeverOpenLocalPrivateHistoryAndManagedSessionCannotDelegateWrites()
+    {
+        var probe = new TestJournal(CreatePrivateEngine(), readable: false);
+        var installed = CreateAdminIpc(CreatePrivateEngine(), journal: probe);
+        int calls = 0;
+        Task<IpcResponse<object>> Delegate() { calls++; return Task.FromResult(IpcResponse<object>.Ok("admin-request", new { })); }
+        var query = JsonSerializer.SerializeToElement(new { type = "query", action = AdminActions.PermissionsQuery,
+            payload = new { targetUserSid = StudentSid } });
+
+        Assert.True((await installed.HandleAsync("admin-request", AdminActions.PermissionsQuery, query,
+            true, Delegate, executorConnected: false)).Success);
+        Assert.Equal(0, calls);
+        Assert.True((await installed.HandleAsync("admin-request", AdminActions.PermissionsQuery, query,
+            true, Delegate, executorConnected: true)).Success);
+        Assert.Equal(1, calls);
+        Assert.Equal(0, probe.RecordReads);
+        Assert.False((await installed.HandleAsync("admin-request", AdminActions.PermissionsQuery, query, false)).Success);
+
+        var managed = CreateAdminIpc(CreatePrivateEngine(), journal: probe,
+            session: () => new("NotDetected", "NotDetected", "Connected", "NotDetected", "User"));
+        var plan = new { permissionId = "personalization.wallpaper", targetUserSid = StudentSid, intent = "Block" };
+        var command = JsonSerializer.SerializeToElement(new { type = "command", action = AdminActions.PermissionsApply,
+            payload = new { plan, revision = new string('0', 64) } });
+        Assert.Equal("INSTITUTIONAL_ACCOUNT_MANAGEMENT",
+            (await managed.HandleAsync("admin-request", AdminActions.PermissionsApply, command, true, Delegate)).ErrorCode);
+        Assert.Equal(1, calls);
+        Assert.False(_registry.ValueExists(RegistryHiveType.Users, $@"{StudentSid}\{WallpaperKey}", WallpaperValue));
+    }
+
+    [Theory]
+    [InlineData("legado")]
+    [InlineData("expansão")]
+    [InlineData("inconclusivo")]
+    public void PriorRecoveryBlocksPreflightWithoutReadingOldRecords(string reason)
+    {
+        string? block = AdminPolicyJournal.CheckPriorRecovery(
+            _ => reason == "inconclusivo" ? throw new UnauthorizedAccessException() : reason == "legado",
+            ["legacy-marker"], () => reason == "expansão");
+        Assert.NotNull(block);
+        var preflight = JsonSerializer.SerializeToElement(RealAgentService.BuildPreflightFromInventory(new(), block));
+        Assert.Equal("BLOCK", preflight.GetProperty("status").GetString());
+        Assert.Equal(1, preflight.GetProperty("summary").GetProperty("block").GetInt32());
+        Assert.Null(AdminPolicyJournal.CheckPriorRecovery(_ => false, ["legacy-marker"], () => false));
+        Assert.True(AdminPolicyJournal.IsAdministrativeSid("S-1-5-32-544"));
+        Assert.True(AdminPolicyJournal.IsAdministrativeSid("S-1-5-18"));
+        Assert.False(AdminPolicyJournal.IsAdministrativeSid("S-1-5-11"));
+        Assert.False(AdminPolicyJournal.IsAdministrativeSid("S-1-5-32-545"));
+    }
+
+    [Fact]
+    public async Task RecoveryOrderStillDetectsLaterChangesWhenClockMovesBack()
+    {
+        var engine = CreatePrivateEngine();
+        var first = await engine.ApplyTransactionAsync(CandidateChange(StudentSid));
+        var reopened = CreatePrivateEngine();
+        var second = await reopened.ApplyTransactionAsync(CandidateChange(StudentSid));
+        var earlier = (await reopened.GetTransactionAsync(first.TransactionId))!;
+        var later = (await reopened.GetTransactionAsync(second.TransactionId))!;
+        Assert.True(earlier.RecoveryOrder < later.RecoveryOrder);
+        later.CreatedAt = earlier.CreatedAt.AddHours(-1);
+        var history = new AdminPolicyHistory([new(reopened, earlier), new(reopened, later)], true);
+        Assert.True(RecoveryHistory.HasLaterChange(earlier, "personalization.wallpaper", history));
+        Assert.False(RecoveryHistory.HasLaterChange(later, "personalization.wallpaper", history));
+    }
+
+    private async Task<ApplyTransactionRequestDto> InterruptApplyAsync()
+    {
+        int writes = 0;
+        var engine = CreatePrivateEngine((path, mode) => ++writes == 4
+            ? throw new SimulatedInterruption() : OpenWrite(path, mode));
+        var request = CandidateChange(StudentSid);
+        await Assert.ThrowsAsync<SimulatedInterruption>(() => engine.ApplyTransactionAsync(request));
+        return request;
+    }
+
+    private TransactionEngine CreatePrivateEngine(Func<string, FileMode, Stream>? writer = null, string machine = FixtureMachine) =>
+        CreateEngine(writer ?? OpenWrite, _ => true, () => machine, userOnly: true);
+
+    private AdminIpc CreateAdminIpc(TransactionEngine engine, TestJournal? journal = null, Func<AdminManagementDto>? session = null)
+    {
+        var accounts = new TestAccounts();
+        AdminManagementDto Unmanaged() => new("NotDetected", "NotDetected", "NotDetected", "NotDetected");
+        var permissions = new AdminPermissionService(_catalog, _registry, _hives, journal ?? new TestJournal(engine), accounts,
+            Unmanaged, _ => (true, "fixture"), new ExpansionEngine(_registry, _ => (false, "fixture")), userPoliciesOnly: true);
+        return new(new AdminAccountService(accounts, Unmanaged), new WindowsAdminDiagnostics(_registry), permissions,
+            session ?? Unmanaged, () => new Semaphore(1, 1));
+    }
+
+    private static object RestorePlan(string transactionId, string sid = StudentSid) =>
+        new { permissionId = "personalization.wallpaper", intent = "Restore", targetUserSid = sid, transactionId };
+
+    private static async Task<JsonElement> PreviewAsync(AdminIpc admin, object plan)
+    {
+        var root = JsonSerializer.SerializeToElement(new { type = "query", action = AdminActions.PermissionsPreview, payload = plan });
+        var reply = await admin.HandleAsync("admin-request", AdminActions.PermissionsPreview, root, authorized: true);
+        Assert.True(reply.Success, reply.Error);
+        return Assert.IsType<JsonElement>(reply.Data);
+    }
+
+    private static Task<IpcResponse<object>> ApplyAsync(AdminIpc admin, object plan, JsonElement preview)
+    {
+        var root = JsonSerializer.SerializeToElement(new
+        {
+            type = "command",
+            action = AdminActions.PermissionsApply,
+            payload = new { plan, revision = preview.GetProperty("revision").GetString() }
+        });
+        return admin.HandleAsync("admin-request", AdminActions.PermissionsApply, root, authorized: true);
+    }
+
+    private sealed class SimulatedInterruption : Exception;
+
+    private sealed class TestJournal(TransactionEngine engine, bool readable = true) : IAdminPolicyJournal
+    {
+        public int RecordReads { get; private set; }
+        public bool CanWrite => readable;
+        public TransactionEngine OpenForWrite() => readable ? engine : throw new InvalidOperationException();
+
+        public async Task<AdminPolicyHistory> ReadAsync(CancellationToken ct)
+        {
+            if (!readable) return new([], false);
+            RecordReads++;
+            var records = await engine.ListTransactionsAsync(ct);
+            return new(records.Select(record => new AdminPolicyRecord(engine, record)).ToArray(), true);
+        }
     }
 
     public void Dispose()

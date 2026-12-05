@@ -32,10 +32,9 @@ namespace WinLab.Desktop.Services
         private readonly IRegistryService _registry;
         private readonly IUserHiveManager _hiveManager;
         private readonly TransactionEngine _localEngine;
-        private readonly AdminPolicyJournal? _protectedTransactions;
+        private readonly bool _usesProtectedTransactions;
         private readonly ExpansionIpc _expansion;
         private readonly AdminIpc _administration;
-        private readonly IAdminAccountStore _accounts;
         private readonly bool _isWindows;
 
         public RealAgentService(
@@ -58,12 +57,11 @@ namespace WinLab.Desktop.Services
             string txDir = transactionDirectory ?? (_isWindows
                 ? @"C:\ProgramData\WinLab\Transactions"
                 : Path.Combine(Path.GetTempPath(), "WinLab_Transactions_Dev"));
-            if (_isWindows && simulateWindows == null && transactionDirectory == null)
-                _protectedTransactions = new AdminPolicyJournal(_catalog, _registry, _hiveManager);
-            _localEngine = new TransactionEngine(_catalog, _registry, _hiveManager, txDir, createDirectory: _protectedTransactions == null);
+            _usesProtectedTransactions = _isWindows && simulateWindows == null && transactionDirectory == null;
+            _localEngine = new TransactionEngine(_catalog, _registry, _hiveManager, txDir, createDirectory: !_usesProtectedTransactions);
             _expansion = new ExpansionIpc(_registry, _scanner, protectExternal: true);
-            _accounts = new WindowsAdminAccountStore(_registry, ExecutorInstallTrust.IsAdministrationStoreProtected);
-            _administration = AdminIpc.ForWindows(_accounts, _registry, _hiveManager, _scanner);
+            var accounts = new WindowsAdminAccountStore(_registry, ExecutorInstallTrust.IsAdministrationStoreProtected);
+            _administration = AdminIpc.ForWindows(accounts, _registry, _hiveManager, _scanner, canAccessRawJournal: false);
         }
 
         public async Task<IpcResponse<object>> HandleRequestAsync(string rawJson)
@@ -110,13 +108,16 @@ namespace WinLab.Desktop.Services
                     bool trusted = installation.Trusted && ExecutorInstallTrust.IsAdministrationStoreProtected();
                     return await _administration.HandleAsync(id, action, root, trusted, async () =>
                     {
+                        bool freshElevation = AdminActions.IsMutation(action) || action is
+                            IpcConstants.ActionCreateLocalAccount or AdminActions.AccountsQuery or AdminActions.AccountsPreview;
                         var response = _executorClient is ElevatedExecutorClient executor
-                            ? await executor.HandleRequestAsync(rawJson, freshElevation: true)
+                            ? await executor.HandleRequestAsync(rawJson, freshElevation)
                             : await _executorClient.HandleRequestAsync(rawJson);
-                        return EnsureReplyToId(response, id);
+                        return CorrelateProtectedResponse(id, response);
                     }, authorizationBlock: trusted ? null : installation.Message ??
                         "O registro de administração do WinLab não pôde ser validado. Peça ao administrador que verifique as permissões da instalação Inno.",
-                        authorizationCode: trusted ? null : installation.ErrorCode ?? "ADMIN_STORE_UNTRUSTED");
+                        authorizationCode: trusted ? null : installation.ErrorCode ?? "ADMIN_STORE_UNTRUSTED",
+                        executorConnected: _executorClient.IsRunning);
                 }
 
                 if (ExpansionRequest.IsAction(action))
@@ -166,6 +167,7 @@ namespace WinLab.Desktop.Services
                                 "PLATFORM_NOT_SUPPORTED");
                         }
 
+                        if (DesktopMutationBlock(id) is { } blocked) return blocked;
                         var delegated = await _executorClient.HandleRequestAsync(rawJson);
                         return EnsureReplyToId(delegated, id);
                     }
@@ -185,7 +187,8 @@ namespace WinLab.Desktop.Services
                         {
                             return IpcResponse<object>.Fail(id, "Inventário real indisponível para o diagnóstico pré-voo.", "PREFLIGHT_UNAVAILABLE");
                         }
-                        return IpcResponse<object>.Ok(id, BuildPreflightFromInventory(inv));
+                        string? priorRecovery = _usesProtectedTransactions ? AdminPolicyJournal.CheckPriorRecovery(_registry) : null;
+                        return IpcResponse<object>.Ok(id, BuildPreflightFromInventory(inv, priorRecovery));
                     }
 
                     case IpcConstants.ActionListPresets:
@@ -242,6 +245,7 @@ namespace WinLab.Desktop.Services
 
                         if (_isWindows)
                         {
+                            if (DesktopMutationBlock(id) is { } blocked) return blocked;
                             var delegated = await _executorClient.HandleRequestAsync(rawJson);
                             return EnsureReplyToId(delegated, id);
                         }
@@ -267,6 +271,7 @@ namespace WinLab.Desktop.Services
 
                         if (_isWindows)
                         {
+                            if (DesktopMutationBlock(id) is { } blocked) return blocked;
                             var delegated = await _executorClient.HandleRequestAsync(rawJson);
                             return EnsureReplyToId(delegated, id);
                         }
@@ -278,12 +283,12 @@ namespace WinLab.Desktop.Services
                     }
 
                     case IpcConstants.ActionQueryRecoveryHistory:
-                        return await QueryRecoveryHistoryAsync(id, root, single: false);
+                        return await QueryRecoveryHistoryAsync(id, root, rawJson, single: false);
 
                     case IpcConstants.ActionQueryTransactionStatus:
                     {
-                        if (_protectedTransactions != null)
-                            return await QueryRecoveryHistoryAsync(id, root, single: true);
+                        if (_usesProtectedTransactions)
+                            return await QueryRecoveryHistoryAsync(id, root, rawJson, single: true);
 
                         string? txId = null;
                         if (root.TryGetProperty("payload", out var payloadProp) &&
@@ -324,6 +329,7 @@ namespace WinLab.Desktop.Services
                     {
                         if (_isWindows)
                         {
+                            if (DesktopMutationBlock(id) is { } blocked) return blocked;
                             var delegated = await _executorClient.HandleRequestAsync(rawJson);
                             return EnsureReplyToId(delegated, id);
                         }
@@ -498,7 +504,7 @@ namespace WinLab.Desktop.Services
             return (true, null, null);
         }
 
-        private static object BuildPreflightFromInventory(MachineInventoryDto inv)
+        internal static object BuildPreflightFromInventory(MachineInventoryDto inv, string? priorRecovery = null)
         {
             int pass = 0;
             int warn = 0;
@@ -580,6 +586,12 @@ namespace WinLab.Desktop.Services
                 pass++;
             }
 
+            if (priorRecovery != null)
+            {
+                block++;
+                notes.Add(priorRecovery);
+            }
+
             int total = Math.Max(1, pass + warn + block);
             int score = block > 0
                 ? Math.Max(20, (pass * 100) / total - 30)
@@ -603,28 +615,37 @@ namespace WinLab.Desktop.Services
             };
         }
 
-        private async Task<IpcResponse<object>> QueryRecoveryHistoryAsync(string id, JsonElement root, bool single)
+        private async Task<IpcResponse<object>> QueryRecoveryHistoryAsync(string id, JsonElement root, string rawJson, bool single)
         {
-            if (!RecoveryHistory.TryReadScope(root, single, out var targetSid, out var transactionId))
+            if (!RecoveryHistory.TryReadScope(root, single, out _, out _))
                 return RecoveryHistory.InvalidScope(id);
 
-            if (_protectedTransactions == null ||
+            if (!_usesProtectedTransactions ||
                 !ExecutorInstallTrust.CheckInstalledExecutor(requireLocalAccount: true).Trusted ||
                 !ExecutorInstallTrust.IsAdministrationStoreProtected())
                 return RecoveryHistory.Unavailable(id);
 
-            try
-            {
-                if (!RecoveryHistory.IsStandardTarget(_accounts.Read(), targetSid!))
-                    return RecoveryHistory.InvalidScope(id);
+            var response = await _executorClient.HandleRequestAsync(rawJson);
+            return CorrelateProtectedResponse(id, response);
+        }
 
-                return RecoveryHistory.Project(id, await _protectedTransactions.ReadAsync(default), targetSid!, transactionId);
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or
-                System.Security.SecurityException or JsonException or System.ComponentModel.Win32Exception)
-            {
-                return RecoveryHistory.Unavailable(id);
-            }
+        private static IpcResponse<object> CorrelateProtectedResponse(string id, IpcResponse<object> response)
+        {
+            if (response.ReplyToId == id) return response;
+            // Connection errors originate in the transport before a request reached the executor.
+            if (!response.Success && string.IsNullOrEmpty(response.ReplyToId) && response.ErrorCode is
+                "UAC_ELEVATION_CANCELLED" or "UAC_ELEVATION_FAILED" or "EXECUTOR_COMMUNICATION_ERROR")
+                return IpcResponse<object>.Fail(id, response.Error ?? "Executor indisponível.", response.ErrorCode);
+            return RecoveryHistory.Unavailable(id);
+        }
+
+        private IpcResponse<object>? DesktopMutationBlock(string id)
+        {
+            if (!_usesProtectedTransactions) return null;
+            var management = WindowsAdminDiagnostics.QueryManagement();
+            return management.Status == "NotDetected" && management.EntraScope != "User" ? null :
+                IpcResponse<object>.Fail(id, "O gerenciamento do computador ou da sessão impede esta alteração.",
+                    "INSTITUTIONAL_ACCOUNT_MANAGEMENT");
         }
 
         private static IpcResponse<object> EnsureReplyToId(IpcResponse<object> response, string expectedReplyToId)

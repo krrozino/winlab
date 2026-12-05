@@ -4,6 +4,7 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text.Json;
+using System.Security.Cryptography;
 using System.Threading;
 using System.Threading.Tasks;
 using WinLab.Contracts.Policies;
@@ -271,7 +272,7 @@ namespace WinLab.Contracts.Transactions
                 if (_userPoliciesOnly && (!Guid.TryParseExact(txId, "D", out var rcTransactionId) || rcTransactionId == Guid.Empty ||
                     request.Policies.Count != 1 ||
                     request.Policies[0] is not { PolicyId.Length: > 0 } operation ||
-                    _catalog.GetPolicy(operation.PolicyId)?.Scope != PolicyScope.User ||
+                    _catalog.GetPolicy(operation.PolicyId) is not RegistryValuePolicyHandler { Scope: PolicyScope.User } ||
                     !SecurityValidator.ValidateTargetUserSid(request.TargetUserSid).IsValid))
                     return new ApplyTransactionResultDto
                     {
@@ -287,6 +288,7 @@ namespace WinLab.Contracts.Transactions
                     Status = TransactionStatus.Pending,
                     CreatedAt = DateTime.UtcNow,
                     MachineBinding = CaptureMachineBinding(),
+                    RecoveryOrder = _userPoliciesOnly ? await NextRecoveryOrderAsync(ct) : null,
                     TargetUserName = _userPoliciesOnly ? null : request.TargetUserName,
                     TargetUserSid = request.TargetUserSid
                 };
@@ -491,6 +493,11 @@ namespace WinLab.Contracts.Transactions
 
                 tx.Baseline = baseline;
                 tx.RollbackPlan = rollbackPlan;
+                if (_userPoliciesOnly)
+                {
+                    tx.RecoveryIntent = handlers.Single().DesiredState;
+                    tx.RecoveryDigest = ComputeRecoveryDigest(tx);
+                }
                 await SaveTransactionAsync(tx, ct);
 
                 // 4. Sequential Apply with Immediate Verification
@@ -636,7 +643,7 @@ namespace WinLab.Contracts.Transactions
 
                 if (rollbackFailures > 0)
                 {
-                    tx.Status = TransactionStatus.Failed;
+                    tx.Status = _userPoliciesOnly ? TransactionStatus.RollingBack : TransactionStatus.Failed;
                     tx.FailureReason = $"{tx.FailureReason} | Recuperação incompleta: {string.Join("; ", rollbackErrors)}";
                     tx.UpdatedAt = DateTime.UtcNow;
                     await SaveRecoveryProgressAsync(tx);
@@ -700,7 +707,8 @@ namespace WinLab.Contracts.Transactions
                 }
 
                 if (!IsBoundToThisMachine(tx) || (_userPoliciesOnly &&
-                    (!SecurityValidator.ValidateTargetUserSid(request.TargetUserSid).IsValid ||
+                    (!HasVerifiedRecovery(tx) ||
+                    !SecurityValidator.ValidateTargetUserSid(request.TargetUserSid).IsValid ||
                     !string.Equals(request.TargetUserSid, tx.TargetUserSid, StringComparison.OrdinalIgnoreCase) ||
                     _hiveManager.ClassifyAccountPrivilege(request.TargetUserSid) != AccountPrivilegeClassification.StandardUser ||
                     tx.Baseline.Entries.Count == 0 ||
@@ -753,9 +761,9 @@ namespace WinLab.Contracts.Transactions
 
                 var selectedActions = policyId == null ? [] : tx.Actions.Where(action =>
                     string.Equals(action.PolicyId, policyId, StringComparison.OrdinalIgnoreCase)).ToArray();
-                if (policyId == null)
+                if (policyId == null || _userPoliciesOnly)
                     tx.Status = TransactionStatus.RollingBack;
-                else
+                if (policyId != null)
                     foreach (var action in selectedActions) action.Status = "RollingBack";
                 await SaveTransactionAsync(tx, ct);
 
@@ -774,10 +782,9 @@ namespace WinLab.Contracts.Transactions
                 if (rollbackFailures > 0)
                 {
                     string incompleteMsg = $"Recuperação incompleta na transação '{request.TransactionId}': {restored} item(ns) restaurado(s), {rollbackFailures} falha(s) ({string.Join("; ", rollbackErrors)}).";
-                    if (policyId == null)
+                    if (policyId == null && !_userPoliciesOnly)
                         tx.Status = TransactionStatus.Failed;
-                    else
-                        foreach (var action in selectedActions) action.Status = "RollbackFailed";
+                    foreach (var action in selectedActions) action.Status = "RollbackFailed";
                     tx.FailureReason = incompleteMsg;
                     tx.UpdatedAt = DateTime.UtcNow;
                     await SaveTransactionAsync(tx, ct);
@@ -795,7 +802,7 @@ namespace WinLab.Contracts.Transactions
 
                 foreach (var action in selectedActions) action.Status = "RolledBackAndVerified";
 
-                tx.Status = policyId == null || tx.Actions.All(action => action.Status == "RolledBackAndVerified")
+                tx.Status = policyId == null || _userPoliciesOnly || tx.Actions.All(action => action.Status == "RolledBackAndVerified")
                     ? TransactionStatus.RolledBack : TransactionStatus.Committed;
                 tx.UpdatedAt = DateTime.UtcNow;
                 await SaveTransactionAsync(tx, ct);
@@ -813,6 +820,46 @@ namespace WinLab.Contracts.Transactions
             {
                 _lock.Release();
             }
+        }
+
+        internal static bool HasVerifiedRecovery(TransactionDto transaction) =>
+            transaction.RecoveryIntent is PolicyDesiredState.Blocked or PolicyDesiredState.NotConfigured &&
+            transaction.RecoveryOrder > 0 && transaction.RecoveryDigest != null && transaction.Baseline?.Entries != null && transaction.RollbackPlan != null &&
+            transaction.RollbackPlan.All(step => step != null) &&
+            string.Equals(transaction.RecoveryDigest, ComputeRecoveryDigest(transaction), StringComparison.Ordinal);
+
+        private static string ComputeRecoveryDigest(TransactionDto transaction) => Convert.ToHexString(SHA256.HashData(
+            JsonSerializer.SerializeToUtf8Bytes(new
+            {
+                transaction.TransactionId,
+                transaction.CreatedAt,
+                transaction.MachineBinding,
+                transaction.TargetUserSid,
+                transaction.RecoveryIntent,
+                transaction.RecoveryOrder,
+                transaction.Baseline,
+                Steps = transaction.RollbackPlan.Select(step => new
+                {
+                    step.Sequence, step.PolicyId, step.Scope, step.Hive, step.SubKey, step.RelativeSubKey,
+                    step.ValueName, step.Operation, step.RestoreKind, step.RestoreValue
+                }).ToArray()
+            })));
+
+        private async Task<long> NextRecoveryOrderAsync(CancellationToken ct)
+        {
+            // The native callers hold the administrative write gate across reservation and mutation.
+            // A machine's clock is not an ordering authority across reboots.
+            var orders = new HashSet<long>();
+            foreach (string path in Directory.EnumerateFiles(_transactionDir, "*.json"))
+            {
+                ct.ThrowIfCancellationRequested();
+                string id = Path.GetFileNameWithoutExtension(path);
+                var transaction = await LoadTransactionAsync(id, ct);
+                if (transaction == null || transaction.TransactionId != id || !IsBoundToThisMachine(transaction) ||
+                    transaction.RecoveryOrder is not > 0 || !orders.Add(transaction.RecoveryOrder.Value))
+                    throw new IOException("Não foi possível confirmar a ordem do histórico de recuperação.");
+            }
+            return orders.Count == 0 ? 1 : checked(orders.Max() + 1);
         }
 
         private static bool IsConfirmedActiveState(PolicyEffectiveState state)
@@ -855,6 +902,8 @@ namespace WinLab.Contracts.Transactions
                     var (hive, resolvedSubKey) = ResolveStepTarget(step, tx.TargetUserSid, hiveScope);
                     var snapshotEntry = FindMatchingSnapshotEntry(tx.Baseline, step, tx.TargetUserSid, resolvedSubKey);
                     bool stepWasPreviouslyApplied = appliedPolicyFilter == null || appliedPolicyFilter.Contains(step.PolicyId);
+                    if (_userPoliciesOnly && !MatchesRecoverableValue(tx, step, hive, resolvedSubKey))
+                        throw new InvalidOperationException("O valor atual diverge do estado anterior e da alteração registrada.");
 
                     if (string.Equals(step.Operation, "DeleteValue", StringComparison.OrdinalIgnoreCase))
                     {
@@ -953,6 +1002,21 @@ namespace WinLab.Contracts.Transactions
             return (restoredCount, failedCount, errors);
         }
 
+        private bool MatchesRecoverableValue(TransactionDto tx, RollbackStepDto step, RegistryHiveType hive, string subKey)
+        {
+            bool absent = IsRegistryValueAbsent(hive, subKey, step.ValueName);
+            bool matchesBaseline = step.Operation == "DeleteValue" ? absent :
+                Enum.TryParse<RegistryValueType>(step.RestoreKind, out var kind) &&
+                VerifyRestoredRegistryValue(hive, subKey, step.ValueName, kind,
+                    NormalizeRegistryValue(kind, step.RestoreValue), out _);
+            if (matchesBaseline) return true;
+            if (step.Status == "RolledBackAndVerified") return false;
+            if (tx.RecoveryIntent == PolicyDesiredState.NotConfigured) return absent;
+            return tx.RecoveryIntent == PolicyDesiredState.Blocked &&
+                _catalog.GetPolicy(step.PolicyId) is RegistryValuePolicyHandler { Scope: PolicyScope.User } handler &&
+                VerifyRestoredRegistryValue(hive, subKey, step.ValueName, handler.ValueType, handler.BlockedValue, out _);
+        }
+
         private bool IsUserScopedStep(RollbackStepDto step, string? targetUserSid)
         {
             if (step.Scope.HasValue)
@@ -1007,6 +1071,10 @@ namespace WinLab.Contracts.Transactions
                     throw new InvalidOperationException(
                         hiveScope?.ErrorMessage ?? $"Hive do usuário '{targetUserSid}' indisponível no momento da recuperação.");
                 }
+
+                if (_userPoliciesOnly && (!string.Equals(hiveScope.UserSid, targetUserSid, StringComparison.OrdinalIgnoreCase) ||
+                    string.IsNullOrWhiteSpace(hiveScope.RootPath) || hiveScope.RootPath.Equals("Software", StringComparison.OrdinalIgnoreCase)))
+                    throw new InvalidOperationException("O perfil lido não corresponde ao alvo de recuperação.");
 
                 string relativeSubKey = ResolveRelativeSubKey(step, targetUserSid);
                 if (string.IsNullOrWhiteSpace(relativeSubKey))
