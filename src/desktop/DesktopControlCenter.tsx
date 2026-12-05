@@ -3014,7 +3014,7 @@ export function DesktopControlCenter({
                 </div>
               ) : (
                 <p className="wl-muted">
-                  WinLab Desktop v0.9.3 (Candidato de homologação).
+                  WinLab Desktop v0.9.4 (Candidato de homologação).
                 </p>
               )}
             </div>
